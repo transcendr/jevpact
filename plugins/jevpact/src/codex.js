@@ -5,6 +5,9 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { Transcript } from './transcript.js';
 import { LocalState } from './local-state.js';
+import { Desktop, CodexError } from './desktop.js';
+
+export { CodexError };
 
 // Private desktop IPC contract observed in Codex 0.155.0-alpha.9.2.
 export const PROTOCOL = Object.freeze({
@@ -14,15 +17,6 @@ export const PROTOCOL = Object.freeze({
   'thread-follower-start-turn': 2,
   'thread-follower-steer-turn': 1,
 });
-
-export class CodexError extends Error {
-  constructor(code, message = code, { ambiguous = false } = {}) {
-    super(message);
-    this.name = 'CodexError';
-    this.code = code;
-    this.ambiguous = ambiguous;
-  }
-}
 
 export function encodeFrame(value, maxBytes = 16 * 1024 * 1024) {
   const body = Buffer.from(JSON.stringify(value));
@@ -39,9 +33,11 @@ export class Codex extends EventEmitter {
     return client;
   }
 
-  constructor({ socketPath = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'ipc', 'ipc.sock'), timeoutMs = 8000, maxFrameBytes = 16 * 1024 * 1024, localState = new LocalState() } = {}) {
+  constructor({ socketPath, timeoutMs = 8000, maxFrameBytes = 16 * 1024 * 1024, localState = new LocalState() } = {}) {
     super();
-    this.socketPath = socketPath;
+    const home = localState.codexHome ?? (process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
+    this.socketPath = socketPath ?? path.join(home, 'ipc', 'ipc.sock');
+    this.desktop = socketPath ? null : new Desktop(home, timeoutMs);
     this.timeoutMs = timeoutMs;
     this.maxFrameBytes = maxFrameBytes;
     this.localState = localState;
@@ -60,6 +56,7 @@ export class Codex extends EventEmitter {
   connect() {
     if (this.disposed) return Promise.reject(new CodexError('closed'));
     if (this.connecting) return this.connecting;
+    if (this.desktop?.ownerId) return Promise.resolve(this);
     if (!this.closed && this.socket?.writable && !this.socket.destroyed && this.clientId !== 'initializing-client') return Promise.resolve(this);
     const attempt = this.openConnection();
     this.connecting = attempt;
@@ -69,6 +66,8 @@ export class Codex extends EventEmitter {
   }
 
   async openConnection() {
+    if (await this.desktop?.connect()) return this;
+    if (this.disposed) throw new CodexError('closed');
     const socket = net.createConnection(this.socketPath);
     this.socket = socket;
     this.closed = false;
@@ -187,6 +186,7 @@ export class Codex extends EventEmitter {
     // A new operation may reconnect. A request already sent on the old socket
     // is rejected by fail() and is never replayed on this connection.
     await this.connect();
+    if (this.desktop?.ownerId) return this.desktop.owner(threadId);
     const response = await this.request('thread-owner-discovery', { hostId: 'local', conversationId: threadId });
     if (typeof response.handledByClientId !== 'string') throw new CodexError('invalid-owner-response');
     return response.handledByClientId;
@@ -253,6 +253,13 @@ export class Codex extends EventEmitter {
 
   async compact(threadId, context = {}) {
     const state = await this.idleState(threadId, context);
+    if (state.ownerClientId.startsWith('app-link:')) {
+      const result = await this.desktop.dispatch(state, 'thread/compact/start', {}, context.isCurrent);
+      if (!result || typeof result !== 'object' || Array.isArray(result)) {
+        throw new CodexError('invalid-compaction-response', undefined, { ambiguous: true });
+      }
+      return { accepted: true, completed: false, threadId, ownerClientId: state.ownerClientId };
+    }
     const response = await this.request('thread-follower-compact-thread', { conversationId: threadId }, { targetClientId: state.ownerClientId, mutation: true, isCurrent: context.isCurrent });
     if (response.result?.ok !== true) throw new CodexError('invalid-compaction-response', undefined, { ambiguous: true });
     return { accepted: true, completed: false, threadId, ownerClientId: state.ownerClientId };
@@ -261,6 +268,16 @@ export class Codex extends EventEmitter {
   async resume(threadId, text, context = {}) {
     if (typeof text !== 'string' || text.trim() === '') throw new CodexError('empty-input');
     const state = await this.idleState(threadId, context);
+    if (state.ownerClientId.startsWith('app-link:')) {
+      const result = await this.desktop.dispatch(state, 'turn/start', {
+        clientUserMessageId: randomUUID(), input: [{ type: 'text', text, text_elements: [] }],
+      }, context.isCurrent);
+      const turnId = result?.turn?.id;
+      if (!turnId || typeof turnId !== 'string' || turnId === state.lastTurnId) {
+        throw new CodexError('invalid-resume-response', undefined, { ambiguous: true });
+      }
+      return { accepted: true, threadId, turnId, ownerClientId: state.ownerClientId };
+    }
     const response = await this.request('thread-follower-start-turn', {
       conversationId: threadId,
       turnStart: {
@@ -273,8 +290,7 @@ export class Codex extends EventEmitter {
     return { accepted: true, threadId, turnId, ownerClientId: state.ownerClientId };
   }
 
-  async steer(threadId, expectedTurnId, text, { isCurrent } = {}) {
-    if (typeof text !== 'string' || text.trim() === '') throw new CodexError('empty-input');
+  async activeState(threadId, expectedTurnId, isCurrent) {
     if (typeof expectedTurnId !== 'string' || !expectedTurnId) throw new CodexError('missing-expected-turn');
     const state = await this.status(threadId);
     if (state.status !== 'active' || !state.turnId) throw new CodexError('thread-not-active');
@@ -282,7 +298,20 @@ export class Codex extends EventEmitter {
     if (state.goalStatus === 'active') throw new CodexError('active-goal-unsupported');
     if (state.turnId !== expectedTurnId) throw new CodexError('stale-turn');
     if (isCurrent && isCurrent() !== true) throw new CodexError('stale-action');
+    return state;
+  }
+
+  async steer(threadId, expectedTurnId, text, { isCurrent } = {}) {
+    if (typeof text !== 'string' || text.trim() === '') throw new CodexError('empty-input');
+    const state = await this.activeState(threadId, expectedTurnId, isCurrent);
     const clientUserMessageId = randomUUID();
+    if (state.ownerClientId.startsWith('app-link:')) {
+      const result = await this.desktop.dispatch(state, 'turn/steer', {
+        expectedTurnId, clientUserMessageId, input: [{ type: 'text', text, text_elements: [] }],
+      }, isCurrent);
+      if (result?.turnId !== expectedTurnId) throw new CodexError('invalid-steer-response', undefined, { ambiguous: true });
+      return { accepted: true, threadId, turnId: expectedTurnId, ownerClientId: state.ownerClientId };
+    }
     // The owner selects the native turn. Our expected-turn check is local;
     // return the native receipt's turn id without claiming atomic targeting.
     const response = await this.request('thread-follower-steer-turn', {
@@ -298,6 +327,7 @@ export class Codex extends EventEmitter {
 
   close() {
     this.disposed = true;
+    this.desktop?.close();
     this.readers.clear();
     if (!this.closed) this.fail(new CodexError('closed'));
     this.socket?.destroy();

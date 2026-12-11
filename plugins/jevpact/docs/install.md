@@ -4,7 +4,7 @@ Jevpact is a Codex plugin made of JavaScript files and hook definitions. There i
 
 ## Requirements
 
-- macOS with the Codex desktop app. Jevpact's native control adapter was tested against the private desktop interface in Codex `0.155.0-alpha.9.2`; later builds must be checked before relying on it.
+- macOS with the Codex desktop app. For ChatGPT.app 26.1209.22210, launch the app through [Codex App Link](https://github.com/transcendr/slopware-skills/tree/main/plugins/codex-app-link) 0.2.19 or later. This exposes the GUI's own app server on a local Unix socket. Older builds can still use their private IPC socket.
 - Node.js 22.13 or later, available at a stable absolute path.
 - A key for TypeSafe's hosted Jev API. Obtain access through the [TypeSafe console](https://console.typesafe.ai/) and review its [API reference](https://api.typesafe.ai/docs).
 - Permission to read the current user's Codex rollout and index files, and to install per-user LaunchAgents.
@@ -67,6 +67,8 @@ codex plugin add jevpact@jevpact
 node plugins/jevpact/bin/jevpact.js service update
 node plugins/jevpact/bin/jevpact.js service status
 ```
+
+After updating, review Jevpact in Settings > Hooks in each desktop profile. If a hook reports that the plugin contents changed, review the updated contents and approve only the hooks you trust. A saved trust label can outlive the content it covers. Start a new conversation and confirm its ID appears in `node plugins/jevpact/bin/jevpact.js status` with that profile's `CODEX_HOME`.
 
 Each published plugin change uses a new manifest version so Codex refreshes its cache. `service update` keeps the expected task set, rotates the stored key if a new `JEV_API_KEY` or `JEV_TEST_KEY` is present, replaces the managed jobs, and verifies the new controller version and task restoration. `service status` reports an update requirement when this clone's version differs from the running controller. Start a new Codex task after the plugin update to pick up changed hook definitions.
 

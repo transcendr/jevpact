@@ -371,3 +371,69 @@ test('invalidation after the idle check still prevents compact and resume dispat
     assert.equal(seen.some(m => m.method.startsWith('thread-follower-')), false);
   }
 });
+
+async function desktopFixture(t, state = active) {
+  const { localState } = await fixture(t, { state });
+  const client = new Codex({ localState });
+  t.after(() => client.close());
+  const server = client.desktop;
+  server.ownerId = 'app-link:fixture';
+  const actions = [];
+  const turn = { id: state.turnId, status: state.turnStatus === 'active' ? 'inProgress' : 'completed' };
+  const responses = {
+    'turn/steer': { turnId: turn.id },
+    'turn/start': { turn: { id: 'continued' } },
+    'thread/compact/start': {},
+  };
+  server.request = async (method, params, mutation) => {
+    if (method === 'thread/loaded/list') return params.cursor ? { data: [threadId] } : { data: [], nextCursor: 'next' };
+    if (method === 'thread/turns/list') {
+      assert.deepEqual(params, { threadId, limit: 1, sortDirection: 'desc' });
+      return { data: [turn] };
+    }
+    assert.equal(mutation, true);
+    actions.push({ method, params });
+    return responses[method];
+  };
+  return { client, actions, turn, responses };
+}
+
+test('desktop pause requires the active native turn and never retries a mismatched receipt', async t => {
+  const { client, actions, turn, responses } = await desktopFixture(t);
+  turn.id = 'later-turn';
+  await assert.rejects(client.steer(threadId, 'active-turn', 'pause'), { code: 'stale-turn' });
+  assert.equal(actions.length, 0);
+  turn.id = 'active-turn';
+  responses['turn/steer'] = { turnId: 'different-turn' };
+  await assert.rejects(client.steer(threadId, 'active-turn', 'pause'), { code: 'invalid-steer-response', ambiguous: true });
+  assert.deepEqual(actions.map(a => a.method), ['turn/steer']);
+  assert.equal(actions[0].params.expectedTurnId, 'active-turn');
+  assert.equal(actions[0].params.input[0].text, 'pause');
+});
+
+test('desktop compaction acknowledges a request only; resume requires an unchanged idle turn', async t => {
+  const { client, actions, turn } = await desktopFixture(t, idle);
+  const context = { expectedTurnId: turn.id };
+  assert.equal((await client.compact(threadId, context)).completed, false);
+  turn.status = 'inProgress';
+  await assert.rejects(client.resume(threadId, 'continue', context), { code: 'thread-not-idle' });
+  turn.status = 'completed';
+  let checks = 0;
+  await assert.rejects(client.resume(threadId, 'continue', { ...context, isCurrent: () => ++checks === 1 }), { code: 'stale-action' });
+  assert.equal((await client.resume(threadId, 'continue', context)).turnId, 'continued');
+  assert.deepEqual(actions.map(a => a.method), ['thread/compact/start', 'turn/start']);
+  assert.deepEqual(actions[0].params, { threadId });
+  assert.equal(actions[1].params.input[0].text, 'continue');
+});
+
+test('losing an App Link connection after dispatch leaves the mutation ambiguous', async t => {
+  const client = new Codex();
+  t.after(() => client.close());
+  const server = client.desktop;
+  const writes = [];
+  server.socket = { writable: true, write: data => writes.push(data), destroy() {} };
+  const pending = server.request('thread/compact/start', { threadId }, true);
+  server.disconnect(server.socket);
+  await assert.rejects(pending, { code: 'disconnected', ambiguous: true });
+  assert.equal(writes.length, 1);
+});

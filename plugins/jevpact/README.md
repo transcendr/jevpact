@@ -12,6 +12,8 @@ Jevpact is a development preview for macOS Codex desktop. Its timing policy is s
 
 ## Install
 
+On current macOS builds, start the Codex desktop app through [Codex App Link](https://github.com/transcendr/slopware-skills/tree/main/plugins/codex-app-link). Jevpact connects to the server for the selected `CODEX_HOME` and only acts on loaded threads. A pause targets the running turn by ID. The controller waits for the rollout to record native compaction before continuing.
+
 You need macOS, the Codex desktop app, Node.js 22.13 or later, and a Jev API key from the [TypeSafe console](https://console.typesafe.ai/). The [TypeSafe API reference](https://api.typesafe.ai/docs) describes the hosted endpoint. Jevpact sends bounded task context to that endpoint for timing decisions.
 
 After the public repository is available:

@@ -234,6 +234,7 @@ export class Controller extends EventEmitter {
         if (s.turnStatus === 'idle' && s.turnId === this.pending.turnId) await this.afterPause(s);
         return;
       }
+      if (s.awaitingTurnInput) { this.skip('awaiting-turn-input', s); return; }
       const u = usage(s);
       if (!(u.inputTokens >= (this.config.minInputTokens ?? DEFAULT_POLICY.minInputTokens)) || !u.contextWindow) {
         this.skip(!u.contextWindow ? 'context-capacity-unavailable' : 'below-input-floor', s); return;

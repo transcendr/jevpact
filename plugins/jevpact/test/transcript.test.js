@@ -461,3 +461,14 @@ test('unknown record, event and response item types are skipped and recorded, no
   assert.deepEqual(s.unrecognized, { 'response-item:configuration_update': 1, 'response-item:future_item': 1,
     'event:new-lifecycle-event': 1, 'record:future_record': 1 });
 });
+
+test('a new turn waits for its own input even when the previous turn had context pressure', async t => {
+  const { reader, append } = await fixture(t, [meta(), event('task_started'), message('user', 'previous'),
+    usage('previous', 400000), event('task_complete'), event('task_started', { turn_id: 'next' })]);
+  assert.equal(reader.snapshot().awaitingTurnInput, true);
+  await append([message('user', '# AGENTS.md instructions', { internal_chat_message_metadata_passthrough: { turn_id: 'next' } })]);
+  assert.equal(reader.snapshot().awaitingTurnInput, true);
+  await append([message('user', 'next assignment', { internal_chat_message_metadata_passthrough: { turn_id: 'next' } })]);
+  assert.equal(reader.snapshot().awaitingTurnInput, false);
+  assert.equal(reader.snapshot().latestUserDirection.text, 'next assignment');
+});

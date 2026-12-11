@@ -1058,3 +1058,15 @@ test('new user direction reassesses the updated state instead of marking it asse
   await controller.tick();
   assert.ok(decisions.length > before);
 });
+
+test('pressure cannot steer between task_started and the initial prompt', async t => {
+  const { reader, controller, pauses } = make(t, { decide: () => ({ action: 'checkpoint', kind: 'pressure' }) });
+  reader.update({ awaitingTurnInput: true });
+  await controller.tick();
+  assert.equal(pauses.length, 0);
+  reader.update({ awaitingTurnInput: false, userEpoch: 2 });
+  await controller.tick();
+  assert.equal(pauses.length, 1);
+  reader.update({ userEpoch: 3 });
+  assert.equal(controller.pending, null, 'a later correction still cancels compaction');
+});

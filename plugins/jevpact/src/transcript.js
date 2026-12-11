@@ -239,6 +239,9 @@ export class Transcript extends EventEmitter {
       if (!this.state.supported) return;
       this.state.turnId = p.turn_id;
       this.state.turnStatus = 'active';
+      // Codex can journal task_started before the opening prompt. Sending a
+      // pause in that gap makes the prompt look like a subsequent correction.
+      this.state.awaitingTurnInput = true;
       this.state.revision++;
     } else if (p.type === 'task_complete' || p.type === 'turn_aborted') {
       if (!identifier(p.turn_id)) return this.disable('invalid-turn');
@@ -247,6 +250,7 @@ export class Transcript extends EventEmitter {
       if (this.state.turnId !== null && p.turn_id !== this.state.turnId) return;
       this.state.turnId = p.turn_id;
       this.state.turnStatus = 'idle';
+      this.state.awaitingTurnInput = false;
       if (p.type === 'turn_aborted') { this.state.userStopped = true; this.state.userEpoch++; }
       this.state.revision++;
     } else if (p.type === 'token_count') {
@@ -287,6 +291,7 @@ export class Transcript extends EventEmitter {
     if (!object(p.usage) || !number(p.usage.input_tokens) || !identifier(p.response_id)) return this.disable('invalid-token-usage');
     if (p.response_id === this.lastResponseId) return;
     this.lastResponseId = p.response_id;
+    this.state.awaitingTurnInput = false;
     this.state.requests++;
     this.state.requestsSinceCompaction++;
     this.setInput(p.usage.input_tokens);
@@ -378,12 +383,15 @@ export class Transcript extends EventEmitter {
     if (content.some(c => !['input_text', 'output_text', 'text'].includes(c.type))) this.omitted(`${p.role}-nontext-content-omitted`, record);
     if (!visible.trim()) return;
     const turnId = metadata?.turn_id ?? this.state.turnId;
+    if (p.role === 'user' && /^(?:# AGENTS\.md instructions|<environment_context>|<INSTRUCTIONS>)/.test(visible.trimStart())) return;
+    if (turnId === this.state.turnId && this.state.awaitingTurnInput) {
+      this.state.awaitingTurnInput = false;
+      this.state.revision++;
+    }
     if (this.options.controlPrefixes.some(prefix => visible.trimStart().startsWith(prefix))) {
       if (p.role === 'user' && visible.trimStart().startsWith(this.options.controlPrefixes[0])) this.markPrompted(turnId);
       return;
     }
-    // Legacy untagged instruction wrappers are never treated as external directions.
-    if (p.role === 'user' && /^(?:# AGENTS\.md instructions|<environment_context>|<INSTRUCTIONS>)/.test(visible.trimStart())) return;
     const text = textLimit(visible, Math.min(6000, this.options.maxChars));
     this.state.omissions.chars += visible.length - text.length;
     const phase = p.phase ?? p.channel ?? null;
