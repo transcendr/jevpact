@@ -348,41 +348,55 @@ export class Controller extends EventEmitter {
     const p = this.pending;
     if (!p?.delivered || !this.isPending(p)) return;
     const final = finalReport(s, p);
-    if (!final?.text?.trim() || final.truncated || final.text.startsWith('[earlier text omitted]')) {
-      this.recover(p, { code: 'pause-wrapup-unavailable' }, 'pause-readiness');
-      return;
-    }
-    const evidenceGap = s.latestOmittedActivity?.sequence > final.sequence;
-    const packet = {
-      source: 'codex-visible-post-pause',
-      preNoticeReport: p.preNoticeReport && { text: p.preNoticeReport.text, sequence: p.preNoticeReport.sequence },
-      finalWrapUp: { text: final.text, sequence: final.sequence },
-      opaqueActivityAfterFinal: !!evidenceGap,
-    };
+    const hasWrapUp = !!final?.text?.trim() && !final.truncated && !final.text.startsWith('[earlier text omitted]');
     this.state = 'checking-pause';
     try {
-      const result = await this.whilePending(p, () => this.assess(s, { signal: p.abort.signal, purpose: 'pause', packet }));
-      await this.reader.refresh();
-      if (!this.isPending(p)) return;
-      const fresh = this.reader.snapshot();
-      if (stamp(fresh) !== p.stamp || fresh.turnStatus !== 'idle' || !fresh.supported || fresh.userStopped) {
-        throw Object.assign(new Error('Pause state changed'), { code: 'pause-state-changed' });
+      let fresh = s;
+      let deferral = 'unknown';
+      let continuation = 'unknown';
+      let freshEvidenceGap = false;
+      if (hasWrapUp) {
+        const evidenceGap = s.latestOmittedActivity?.sequence > final.sequence;
+        const packet = {
+          source: 'codex-visible-post-pause',
+          preNoticeReport: p.preNoticeReport && { text: p.preNoticeReport.text, sequence: p.preNoticeReport.sequence },
+          finalWrapUp: { text: final.text, sequence: final.sequence },
+          opaqueActivityAfterFinal: !!evidenceGap,
+        };
+        let result = null;
+        try {
+          result = await this.whilePending(p, () => this.assess(s, { signal: p.abort.signal, purpose: 'pause', packet }));
+        } catch (error) {
+          if (!this.isPending(p) || error?.code === 'action-cancelled') return;
+        }
+        await this.reader.refresh();
+        if (!this.isPending(p)) return;
+        fresh = this.reader.snapshot();
+        if (stamp(fresh) !== p.stamp || fresh.turnStatus !== 'idle' || !fresh.supported || fresh.userStopped) {
+          throw Object.assign(new Error('Pause state changed'), { code: 'pause-state-changed' });
+        }
+        const freshFinal = finalReport(fresh, p);
+        p.pauseWrapUp = freshFinal?.text ?? final.text;
+        freshEvidenceGap = fresh.latestOmittedActivity?.sequence > (freshFinal?.sequence ?? -1);
+        if (result) {
+          const rawDeferral = result.answers?.deferral?.choice ?? 'unknown';
+          const rawContinuation = result.answers?.continuation?.choice ?? 'unknown';
+          const changed = fresh.revision !== s.revision;
+          this.record('pause-checked', { kind: p.kind, deferral: rawDeferral, continuation: rawContinuation, changed,
+            evidenceGap: !!freshEvidenceGap, evaluationId: result.evaluationId, checkpointEvaluationId: p.evaluationId,
+            latencyMs: result.latencyMs });
+          if (!changed) {
+            deferral = rawDeferral;
+            continuation = rawContinuation;
+          }
+        }
+      } else {
+        this.diagnose('pause-wrapup-unavailable', { kind: p.kind }, s);
       }
-      const deferral = result.answers?.deferral?.choice ?? 'unknown';
-      const continuation = result.answers?.continuation?.choice ?? 'unknown';
-      const freshFinal = finalReport(fresh, p);
-      p.pauseWrapUp = freshFinal?.text ?? final.text;
-      const freshEvidenceGap = fresh.latestOmittedActivity?.sequence > (freshFinal?.sequence ?? -1);
-      const changed = fresh.revision !== s.revision;
-      this.record('pause-checked', { kind: p.kind, deferral, continuation, changed, evidenceGap: !!freshEvidenceGap,
-        evaluationId: result.evaluationId, checkpointEvaluationId: p.evaluationId,
-        latencyMs: result.latencyMs });
-      if (changed) throw Object.assign(new Error('Continuation evidence changed during the pause check'), { code: 'pause-continuation-stale' });
-      if (!['yes', 'no'].includes(deferral)) throw Object.assign(new Error('Deferral answer is unknown'), { code: 'deferral-uncertain' });
-      if (!['yes', 'no'].includes(continuation)) throw Object.assign(new Error('Continuation answer is unknown'), { code: 'continuation-uncertain' });
+      const resume = continuation !== 'no';
       if (p.adoptedCompaction) {
         // Native compaction already ran; never request a second one.
-        if (continuation === 'yes') await this.continueWithoutCompaction(fresh, p);
+        if (resume) await this.continueWithoutCompaction(fresh, p);
         else {
           this.record('compacted', { kind: p.kind, origin: 'native' });
           this.pending = null;
@@ -391,10 +405,10 @@ export class Controller extends EventEmitter {
         }
         return;
       }
-      if (deferral === 'yes' || (freshEvidenceGap && p.kind !== 'pressure')) {
+      if (p.kind !== 'pressure' && (deferral === 'yes' || freshEvidenceGap)) {
         p.deferralReason = deferral === 'yes' ? 'agent-deferred-compaction' : 'opaque-activity-after-final';
         this.record('checkpoint-withdrawn', { reason: p.deferralReason });
-        if (continuation === 'yes') await this.continueWithoutCompaction(fresh, p);
+        if (resume) await this.continueWithoutCompaction(fresh, p);
         else {
           this.pending = null;
           this.state = 'observing';
@@ -402,8 +416,12 @@ export class Controller extends EventEmitter {
         }
         return;
       }
-      if (freshEvidenceGap) this.record('pressure-fallback', { reason: 'headroom decision retained despite opaque activity' });
-      await this.compact(fresh, continuation === 'yes');
+      if (deferral === 'yes' || freshEvidenceGap) {
+        this.record('pressure-fallback', { reason: deferral === 'yes'
+          ? 'headroom decision retained despite deferral'
+          : 'headroom decision retained despite opaque activity' });
+      }
+      await this.compact(fresh, resume);
     } catch (error) {
       if (this.isPending(p) && error?.code !== 'action-cancelled') this.recover(p, error, 'pause-check-or-continuation');
     }
