@@ -1,11 +1,12 @@
 import net from 'node:net';
+import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { Transcript } from './transcript.js';
 import { LocalState } from './local-state.js';
-import { Desktop, CodexError } from './desktop.js';
+import { AppServer, CodexError } from './app-server.js';
 
 export { CodexError };
 
@@ -37,7 +38,8 @@ export class Codex extends EventEmitter {
     super();
     const home = localState.codexHome ?? (process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
     this.socketPath = socketPath ?? path.join(home, 'ipc', 'ipc.sock');
-    this.desktop = socketPath ? null : new Desktop(home, timeoutMs);
+    this.desktop = socketPath ? null : new AppServer(home, timeoutMs, 'app-link');
+    this.daemon = socketPath ? null : new AppServer(home, timeoutMs, 'daemon');
     this.timeoutMs = timeoutMs;
     this.maxFrameBytes = maxFrameBytes;
     this.localState = localState;
@@ -53,21 +55,23 @@ export class Codex extends EventEmitter {
     this.capabilities = Object.freeze({ status: true, compact: true, resume: true, steer: true, exactTurnSteer: false, childPreservingInterrupt: false, atomicIdleMutation: false });
   }
 
-  connect() {
+  async connect() {
+    if (await this.desktop?.connect() || await this.daemon?.connect()) return this;
+    return this.connectIpc();
+  }
+
+  connectIpc() {
     if (this.disposed) return Promise.reject(new CodexError('closed'));
     if (this.connecting) return this.connecting;
-    if (this.desktop?.ownerId) return Promise.resolve(this);
     if (!this.closed && this.socket?.writable && !this.socket.destroyed && this.clientId !== 'initializing-client') return Promise.resolve(this);
-    const attempt = this.openConnection();
+    const attempt = this.openIpc();
     this.connecting = attempt;
     const clear = () => { if (this.connecting === attempt) this.connecting = null; };
     attempt.then(clear, clear);
     return attempt;
   }
 
-  async openConnection() {
-    if (await this.desktop?.connect()) return this;
-    if (this.disposed) throw new CodexError('closed');
+  async openIpc() {
     const socket = net.createConnection(this.socketPath);
     this.socket = socket;
     this.closed = false;
@@ -183,13 +187,23 @@ export class Codex extends EventEmitter {
 
   async owner(threadId) {
     if (typeof threadId !== 'string' || !threadId) throw new CodexError('invalid-thread-id');
-    // A new operation may reconnect. A request already sent on the old socket
-    // is rejected by fail() and is never replayed on this connection.
-    await this.connect();
-    if (this.desktop?.ownerId) return this.desktop.owner(threadId);
+    const owner = await this.desktop?.owner(threadId) ?? await this.daemon?.owner(threadId);
+    if (owner) return owner;
+    if (this.desktop?.ownerId || (this.daemon?.ownerId && !existsSync(this.socketPath))) {
+      throw new CodexError('no-client-found');
+    }
+    await this.connectIpc();
     const response = await this.request('thread-owner-discovery', { hostId: 'local', conversationId: threadId });
     if (typeof response.handledByClientId !== 'string') throw new CodexError('invalid-owner-response');
     return response.handledByClientId;
+  }
+
+  // Keep the original route even if its socket closed during the rollout read.
+  // Dispatch checks the connection identity and fails without replaying the action.
+  serverFor(ownerClientId) {
+    if (ownerClientId.startsWith('app-link:')) return this.desktop;
+    if (ownerClientId.startsWith('daemon:')) return this.daemon;
+    return null;
   }
 
   status(threadId) {
@@ -253,8 +267,9 @@ export class Codex extends EventEmitter {
 
   async compact(threadId, context = {}) {
     const state = await this.idleState(threadId, context);
-    if (state.ownerClientId.startsWith('app-link:')) {
-      const result = await this.desktop.dispatch(state, 'thread/compact/start', {}, context.isCurrent);
+    const server = this.serverFor(state.ownerClientId);
+    if (server) {
+      const result = await server.dispatch(state, 'thread/compact/start', {}, context.isCurrent);
       if (!result || typeof result !== 'object' || Array.isArray(result)) {
         throw new CodexError('invalid-compaction-response', undefined, { ambiguous: true });
       }
@@ -268,8 +283,9 @@ export class Codex extends EventEmitter {
   async resume(threadId, text, context = {}) {
     if (typeof text !== 'string' || text.trim() === '') throw new CodexError('empty-input');
     const state = await this.idleState(threadId, context);
-    if (state.ownerClientId.startsWith('app-link:')) {
-      const result = await this.desktop.dispatch(state, 'turn/start', {
+    const server = this.serverFor(state.ownerClientId);
+    if (server) {
+      const result = await server.dispatch(state, 'turn/start', {
         clientUserMessageId: randomUUID(), input: [{ type: 'text', text, text_elements: [] }],
       }, context.isCurrent);
       const turnId = result?.turn?.id;
@@ -305,8 +321,9 @@ export class Codex extends EventEmitter {
     if (typeof text !== 'string' || text.trim() === '') throw new CodexError('empty-input');
     const state = await this.activeState(threadId, expectedTurnId, isCurrent);
     const clientUserMessageId = randomUUID();
-    if (state.ownerClientId.startsWith('app-link:')) {
-      const result = await this.desktop.dispatch(state, 'turn/steer', {
+    const server = this.serverFor(state.ownerClientId);
+    if (server) {
+      const result = await server.dispatch(state, 'turn/steer', {
         expectedTurnId, clientUserMessageId, input: [{ type: 'text', text, text_elements: [] }],
       }, isCurrent);
       if (result?.turnId !== expectedTurnId) throw new CodexError('invalid-steer-response', undefined, { ambiguous: true });
@@ -328,6 +345,7 @@ export class Codex extends EventEmitter {
   close() {
     this.disposed = true;
     this.desktop?.close();
+    this.daemon?.close();
     this.readers.clear();
     if (!this.closed) this.fail(new CodexError('closed'));
     this.socket?.destroy();

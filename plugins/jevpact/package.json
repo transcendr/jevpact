@@ -1,7 +1,7 @@
 {
   "name": "jevpact",
   "version": "0.1.0-dev.1",
-  "description": "Work-sensitive compaction timing for the Codex desktop app",
+  "description": "Work-sensitive compaction timing for Codex desktop and CLI sessions",
   "author": "Slopware Engineer (https://x.com/aienginerd)",
   "homepage": "https://x.com/aienginerd",
   "repository": {

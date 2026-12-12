@@ -372,12 +372,8 @@ test('invalidation after the idle check still prevents compact and resume dispat
   }
 });
 
-async function desktopFixture(t, state = active) {
-  const { localState } = await fixture(t, { state });
-  const client = new Codex({ localState });
-  t.after(() => client.close());
-  const server = client.desktop;
-  server.ownerId = 'app-link:fixture';
+function loadedServer(server, id, state) {
+  server.ownerId = server.kind + ':fixture';
   const actions = [];
   const turn = { id: state.turnId, status: state.turnStatus === 'active' ? 'inProgress' : 'completed' };
   const responses = {
@@ -386,17 +382,66 @@ async function desktopFixture(t, state = active) {
     'thread/compact/start': {},
   };
   server.request = async (method, params, mutation) => {
-    if (method === 'thread/loaded/list') return params.cursor ? { data: [threadId] } : { data: [], nextCursor: 'next' };
+    if (method === 'thread/loaded/list') return params.cursor ? { data: [id] } : { data: [], nextCursor: 'next' };
     if (method === 'thread/turns/list') {
-      assert.deepEqual(params, { threadId, limit: 1, sortDirection: 'desc' });
+      assert.deepEqual(params, { threadId: id, limit: 1, sortDirection: 'desc' });
       return { data: [turn] };
     }
     assert.equal(mutation, true);
+    assert.equal(params.threadId, id);
     actions.push({ method, params });
     return responses[method];
   };
-  return { client, actions, turn, responses };
+  return { actions, turn, responses };
 }
+
+async function desktopFixture(t, state = active) {
+  const { localState } = await fixture(t, { state });
+  const client = new Codex({ localState });
+  t.after(() => client.close());
+  return { client, ...loadedServer(client.desktop, threadId, state) };
+}
+
+test('one controller routes simultaneous desktop and CLI threads to their own servers', async t => {
+  const { localState, rolloutPath } = await fixture(t, { state: active });
+  const client = new Codex({ localState });
+  t.after(() => client.close());
+  const desktop = loadedServer(client.desktop, 'other-thread', idle);
+  const cli = loadedServer(client.daemon, threadId, active);
+  const [ownerId, pause] = await Promise.all([
+    client.owner('other-thread'), client.steer(threadId, active.turnId, 'pause'),
+  ]);
+  assert.equal(ownerId, 'app-link:fixture');
+  assert.equal(pause.ownerClientId, 'daemon:fixture');
+  assert.equal(pause.turnId, active.turnId);
+  assert.equal(cli.actions[0].params.expectedTurnId, active.turnId);
+  await appendFile(rolloutPath, event('task_complete', active.turnId));
+  cli.turn.status = 'completed';
+  const context = { expectedTurnId: active.turnId };
+  assert.equal((await client.compact(threadId, context)).completed, false);
+  assert.equal((await client.resume(threadId, 'continue', context)).turnId, 'continued');
+  assert.deepEqual(cli.actions.map(a => a.method), ['turn/steer', 'thread/compact/start', 'turn/start']);
+  assert.deepEqual(desktop.actions, []);
+  await assert.rejects(client.owner('unloaded'), { code: 'no-client-found' });
+});
+
+test('a CLI-only session checks the exact turn and rejects a replaced daemon before dispatch', async t => {
+  const { localState } = await fixture(t, { state: active });
+  const client = new Codex({ localState });
+  t.after(() => client.close());
+  const cli = loadedServer(client.daemon, threadId, active);
+  assert.equal(await client.connect(), client);
+  assert.equal((await client.status(threadId)).ownerClientId, 'daemon:fixture');
+  assert.equal(client.socket, null);
+  cli.turn.id = 'later-turn';
+  await assert.rejects(client.steer(threadId, active.turnId, 'pause'), { code: 'stale-turn' });
+  cli.turn.id = active.turnId;
+  await assert.rejects(client.steer(threadId, active.turnId, 'pause', { isCurrent: () => {
+    client.daemon.ownerId = 'daemon:replacement';
+    return true;
+  } }), { code: 'disconnected' });
+  assert.deepEqual(cli.actions, []);
+});
 
 test('desktop pause requires the active native turn and never retries a mismatched receipt', async t => {
   const { client, actions, turn, responses } = await desktopFixture(t);

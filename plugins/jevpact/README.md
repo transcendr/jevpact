@@ -8,13 +8,13 @@ Jevpact is an open-source, local Codex plugin that watches the shape of ongoing 
 
 Free forever ♡ · by [Slopware Engineer](https://x.com/aienginerd). The plugin is free; a TypeSafe Jev API account may have its own charges.
 
-Jevpact is a development preview for macOS Codex desktop. Its timing policy is still being evaluated; the tested private desktop interface and transcript shape may change in later Codex builds. It does not promise fewer tokens, better task outcomes, or support on web and mobile Codex.
+Jevpact is a development preview for Codex desktop and the interactive Codex CLI on macOS. Its timing policy is still being evaluated. The server interface and transcript format may change in later Codex builds. It does not promise fewer tokens, better task outcomes, or support on web and mobile Codex.
 
 ## Install
 
-On current macOS builds, start the Codex desktop app through [Codex App Link](https://github.com/transcendr/slopware-skills/tree/main/plugins/codex-app-link). Jevpact connects to the server for the selected `CODEX_HOME` and only acts on loaded threads. A pause targets the running turn by ID. The controller waits for the rollout to record native compaction before continuing.
+For desktop threads, start the app through [Codex App Link](https://github.com/transcendr/slopware-skills/tree/main/plugins/codex-app-link). For CLI threads, use the native interactive CLI with its shared local daemon. Both can run at once. Jevpact checks which server in the selected `CODEX_HOME` has the thread loaded, targets its active turn by ID, and waits for the transcript to record native compaction before continuing.
 
-You need macOS, the Codex desktop app, Node.js 22.13 or later, and a Jev API key from the [TypeSafe console](https://console.typesafe.ai/). The [TypeSafe API reference](https://api.typesafe.ai/docs) describes the hosted endpoint. Jevpact sends bounded task context to that endpoint for timing decisions.
+You need macOS, Codex, Node.js 22.13 or later, and a Jev API key from the [TypeSafe console](https://console.typesafe.ai/). The [TypeSafe API reference](https://api.typesafe.ai/docs) describes the hosted endpoint. Jevpact sends bounded task context to that endpoint for timing decisions.
 
 After the public repository is available:
 

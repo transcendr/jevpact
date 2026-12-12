@@ -12,27 +12,40 @@ export class CodexError extends Error {
   }
 }
 
-// App Link creates a distinct server per desktop profile. A server restart
-// invalidates every receipt and outstanding request on its old connection.
-export class Desktop {
-  constructor(home, timeoutMs) {
+// A profile can have both servers. Each connection owns its pending requests
+// and gets a new identity on reconnect so stale receipts cannot be reused.
+export class AppServer {
+  constructor(home, timeoutMs, kind) {
     this.home = home;
     this.timeoutMs = timeoutMs;
+    this.kind = kind;
+    this.connecting = null;
     this.pending = new Map();
     this.socket = null;
     this.ownerId = null;
     this.closed = false;
   }
 
-  async connect() {
+  async endpoints() {
+    if (this.kind === 'daemon') return [path.join(this.home, 'app-server-control', 'app-server-control.sock')];
     const dir = path.join(this.home, 'codex-app-link');
     let names;
     try { names = await readdir(dir); }
-    catch (e) { if (e.code === 'ENOENT') return false; throw e; }
-    for (const name of names) {
-      if (!/^desktop-\d+\.sock$/.test(name)) continue;
+    catch (e) { if (e.code === 'ENOENT') return []; throw e; }
+    return names.filter(name => /^desktop-\d+\.sock$/.test(name)).map(name => path.join(dir, name));
+  }
+
+  async connect() {
+    if (this.closed) throw new CodexError('closed');
+    if (this.ownerId) return true;
+    this.connecting ??= this.open().finally(() => { this.connecting = null; });
+    return this.connecting;
+  }
+
+  async open() {
+    for (const endpoint of await this.endpoints()) {
       let socket;
-      try { socket = await connect(path.join(dir, name), this.timeoutMs); }
+      try { socket = await connect(endpoint, this.timeoutMs); }
       catch (e) {
         if (['ENOENT', 'ECONNREFUSED'].includes(e.code)) continue;
         throw new CodexError('connection-error');
@@ -49,11 +62,11 @@ export class Desktop {
     try {
       const result = await this.request('initialize', { clientInfo: { name: 'jevpact', version: '0.1.0' } });
       if (!result?.codexHome || await realpath(result.codexHome) !== await realpath(this.home)) {
-        throw new CodexError('wrong-desktop-home');
+        throw new CodexError(this.kind === 'daemon' ? 'wrong-daemon-home' : 'wrong-desktop-home');
       }
       if (socket !== this.socket) throw new CodexError('disconnected');
       writeFrame(socket, Buffer.from(JSON.stringify({ method: 'initialized' })));
-      this.ownerId = 'app-link:' + randomUUID();
+      this.ownerId = this.kind + ':' + randomUUID();
       return true;
     } catch (e) { this.disconnect(socket); throw e; }
   }
@@ -94,12 +107,13 @@ export class Desktop {
   }
 
   async owner(threadId) {
+    if (!await this.connect()) return null;
     const owner = this.ownerId;
     for (let cursor = null; ;) {
       const page = await this.request('thread/loaded/list', cursor ? { cursor } : {});
       if (!owner || this.ownerId !== owner) throw new CodexError('disconnected');
       if (page.data.includes(threadId)) return owner;
-      if (!page.nextCursor) throw new CodexError('no-client-found');
+      if (!page.nextCursor) return null;
       cursor = page.nextCursor;
     }
   }

@@ -4,7 +4,8 @@ Jevpact is a Codex plugin made of JavaScript files and hook definitions. There i
 
 ## Requirements
 
-- macOS with the Codex desktop app. For ChatGPT.app 26.1209.22210, launch the app through [Codex App Link](https://github.com/transcendr/slopware-skills/tree/main/plugins/codex-app-link) 0.2.19 or later. This exposes the GUI's own app server on a local Unix socket. Older builds can still use their private IPC socket.
+- macOS with Codex desktop or the interactive Codex CLI. For ChatGPT.app 26.1209.22210, launch the app through [Codex App Link](https://github.com/transcendr/slopware-skills/tree/main/plugins/codex-app-link) 0.2.19 or later. Older builds can still use their private IPC socket.
+- For CLI sessions, use the shared local daemon under the same `CODEX_HOME` as Jevpact. Run `codex app-server daemon version` to check it. In a Tern shell, `command codex` bypasses Tern's ACP wrapper. A private ACP server or a CLI started with `--no-daemon` can emit hooks without being reachable for pause, compaction, or resume.
 - Node.js 22.13 or later, available at a stable absolute path.
 - A key for TypeSafe's hosted Jev API. Obtain access through the [TypeSafe console](https://console.typesafe.ai/) and review its [API reference](https://api.typesafe.ai/docs).
 - Permission to read the current user's Codex rollout and index files, and to install per-user LaunchAgents.
@@ -68,7 +69,7 @@ node plugins/jevpact/bin/jevpact.js service update
 node plugins/jevpact/bin/jevpact.js service status
 ```
 
-After updating, review Jevpact in Settings > Hooks in each desktop profile. If a hook reports that the plugin contents changed, review the updated contents and approve only the hooks you trust. A saved trust label can outlive the content it covers. Start a new conversation and confirm its ID appears in `node plugins/jevpact/bin/jevpact.js status` with that profile's `CODEX_HOME`.
+After updating, review Jevpact in Settings > Hooks on desktop or `/hooks` in the CLI for each profile. If a hook reports that the plugin contents changed, review the updated contents and approve only the hooks you trust. A saved trust label can outlive the content it covers. Start a new conversation and confirm its ID appears in `node plugins/jevpact/bin/jevpact.js status` with that profile's `CODEX_HOME`.
 
 Each published plugin change uses a new manifest version so Codex refreshes its cache. `service update` keeps the expected task set, rotates the stored key if a new `JEV_API_KEY` or `JEV_TEST_KEY` is present, replaces the managed jobs, and verifies the new controller version and task restoration. `service status` reports an update requirement when this clone's version differs from the running controller. Start a new Codex task after the plugin update to pick up changed hook definitions.
 
