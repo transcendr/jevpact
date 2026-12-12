@@ -138,6 +138,7 @@ test('native compaction resets observed usage and counts requests exactly once',
   assert.equal(reader.snapshot().requests, 1);
   assert.equal(reader.snapshot().requestsSinceCompaction, 0);
   assert.equal(reader.snapshot().compactionGeneration, 1);
+  assert.equal(reader.snapshot().compactionTurnId, 'turn-1');
   assert.equal(reader.snapshot().inputTokens, null);
   assert.equal(reader.snapshot().baselineInputTokens, null);
   await append([event('token_count', { info: { last_token_usage: { input_tokens: 220000 } } })]);
@@ -147,6 +148,14 @@ test('native compaction resets observed usage and counts requests exactly once',
   assert.equal(reader.snapshot().baselineInputTokens, 42000);
   assert.equal(reader.snapshot().usage.recentGrowthTokens, 3000);
   assert.ok(!reader.snapshot().packet.includes('private summary'));
+});
+
+test('a later turn in the same read cannot take ownership of an earlier compaction', async t => {
+  const { reader, append } = await fixture(t, [meta(), event('task_started')]);
+  await append([record('compacted', { message: 'summary' }), event('task_complete'),
+    event('task_started', { turn_id: 'next' }), event('task_complete', { turn_id: 'next' })]);
+  assert.equal(reader.snapshot().turnId, 'next');
+  assert.equal(reader.snapshot().compactionTurnId, 'turn-1');
 });
 
 test('control messages are excluded and only subsequent wrap-up is prompted', async t => {

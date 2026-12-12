@@ -7,6 +7,7 @@ import { EventEmitter } from 'node:events';
 import { Transcript } from './transcript.js';
 import { LocalState } from './local-state.js';
 import { AppServer, CodexError } from './app-server.js';
+import { Tern } from './tern.mjs';
 
 export { CodexError };
 
@@ -40,6 +41,7 @@ export class Codex extends EventEmitter {
     this.socketPath = socketPath ?? path.join(home, 'ipc', 'ipc.sock');
     this.desktop = socketPath ? null : new AppServer(home, timeoutMs, 'app-link');
     this.daemon = socketPath ? null : new AppServer(home, timeoutMs, 'daemon');
+    this.tern = socketPath ? null : new Tern(home, timeoutMs);
     this.timeoutMs = timeoutMs;
     this.maxFrameBytes = maxFrameBytes;
     this.localState = localState;
@@ -187,7 +189,8 @@ export class Codex extends EventEmitter {
 
   async owner(threadId) {
     if (typeof threadId !== 'string' || !threadId) throw new CodexError('invalid-thread-id');
-    const owner = await this.desktop?.owner(threadId) ?? await this.daemon?.owner(threadId);
+    const owner = await this.desktop?.owner(threadId) ?? await this.daemon?.owner(threadId)
+      ?? await this.tern?.owner(threadId);
     if (owner) return owner;
     if (this.desktop?.ownerId || (this.daemon?.ownerId && !existsSync(this.socketPath))) {
       throw new CodexError('no-client-found');
@@ -203,6 +206,7 @@ export class Codex extends EventEmitter {
   serverFor(ownerClientId) {
     if (ownerClientId.startsWith('app-link:')) return this.desktop;
     if (ownerClientId.startsWith('daemon:')) return this.daemon;
+    if (ownerClientId.startsWith('tern:')) return this.tern;
     return null;
   }
 

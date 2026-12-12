@@ -20,6 +20,12 @@ Diagnostic history is a local 30-day, 5 GB rolling store. It contains exact reda
 
 The timing policy remains experimental. A hook installation, a model answer, or a successful compaction request is not proof that native compaction completed or that the work resumed. The controller records each of those stages separately. A task with an active native Codex goal is not eligible for automatic pause or compaction.
 
+## Slow compactions
+
+Jevpact keeps watching an active compaction turn past `compactionTimeoutMs`. If it cannot confirm progress at the deadline, it reports `recovery-required`. The running controller can still finish a timed-out request when the recorded turn reports `PostCompact`, the transcript shows one new compaction, and the same turn ends normally. It preserves the original decision about whether to resume. A stop or new user input cancels the pending continuation.
+
+If Jevpact cannot match the turn, inspect the thread before continuing manually. A service restart discards pending actions.
+
 ## Configuration
 
 `~/.jevpact/config.json` is created when the controller or CLI first reads it. Its pre-made `default` global profile contains the source defaults and is editable. If the selected global profile or the default profile entry is missing, Jevpact restores the default binding and entry when possible; source defaults remain the fallback if the repair cannot be saved. `config list` shows common settings first and advanced settings afterward; `config show` includes each effective value and its source. The bundled `jevpact-config` skill uses these commands to explain and change settings when asked in a Codex task.

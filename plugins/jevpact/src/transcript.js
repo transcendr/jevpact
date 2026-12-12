@@ -77,7 +77,7 @@ export class Transcript extends EventEmitter {
       supported: false, disabledReason: 'not-open', sessionId: null, cliVersion: null,
       revision: 0, turnId: null, turnStatus: 'unknown', userEpoch: 0, userStopped: false,
       goalStatus: null, goalStatusObserved: false,
-      compactionGeneration: 0, requests: 0, requestsSinceCompaction: 0,
+      compactionGeneration: 0, compactionTurnId: null, requests: 0, requestsSinceCompaction: 0,
       inputTokens: null, modelContextWindow: null, baselineInputTokens: null, recentGrowthTokens: 0,
       latestUserDirection: null, objective: null, messages: [], latestOmittedActivity: null,
       recentUserRequests: [], recentFinalReports: [],
@@ -212,6 +212,8 @@ export class Transcript extends EventEmitter {
     if (record.type === 'compacted') {
       if (typeof p.message !== 'string' || ('replacement_history' in p && !Array.isArray(p.replacement_history))) return this.disable('invalid-compaction');
       this.state.compactionGeneration++;
+      // One refresh may also read the next turn before emitting its change.
+      this.state.compactionTurnId = this.state.turnId;
       this.state.requestsSinceCompaction = 0;
       this.state.inputTokens = null;
       this.state.baselineInputTokens = null;

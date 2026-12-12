@@ -5,10 +5,21 @@ Jevpact is a Codex plugin made of JavaScript files and hook definitions. There i
 ## Requirements
 
 - macOS with Codex desktop or the interactive Codex CLI. For ChatGPT.app 26.1209.22210, launch the app through [Codex App Link](https://github.com/transcendr/slopware-skills/tree/main/plugins/codex-app-link) 0.2.19 or later. Older builds can still use their private IPC socket.
-- For CLI sessions, use the shared local daemon under the same `CODEX_HOME` as Jevpact. Run `codex app-server daemon version` to check it. In a Tern shell, `command codex` bypasses Tern's ACP wrapper. A private ACP server or a CLI started with `--no-daemon` can emit hooks without being reachable for pause, compaction, or resume.
+- For native CLI sessions, use the shared local daemon under the same `CODEX_HOME` as Jevpact. Run `codex app-server daemon version` to check it. In a Tern shell, `command codex` selects this route. Tern’s built-in Codex chat has its own integration below. Other private ACP servers and a CLI started with `--no-daemon` can emit hooks without being reachable for pause, compaction, or resume.
 - Node.js 22.13 or later, available at a stable absolute path.
 - A key for TypeSafe's hosted Jev API. Obtain access through the [TypeSafe console](https://console.typesafe.ai/) and review its [API reference](https://api.typesafe.ai/docs).
 - Permission to read the current user's Codex rollout and index files, and to install per-user LaunchAgents.
+
+### Tern Codex chats
+
+Install the window plugin from [Codex App Link](https://github.com/transcendr/slopware-skills/tree/main/plugins/codex-app-link) 0.2.20 or later under the same macOS account as Jevpact. Set `CT` to the skill’s `scripts/codex-thread.mjs`.
+
+```bash
+tern plugin install "$(dirname "$CT")/../tern"
+node "$CT" status "$THREAD_ID"
+```
+
+An open Tern chat should report `via=tern`. Jevpact uses its existing lifecycle hooks for observation. It sends pause and resume through the matching pane’s composer and requests native compaction with `/compact`. It checks the resulting turn ID in the transcript. Leave drafts and pending prompts to the user. If delivery is unconfirmed, check the thread before retrying.
 
 ## Full local install
 

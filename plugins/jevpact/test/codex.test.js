@@ -425,6 +425,41 @@ test('one controller routes simultaneous desktop and CLI threads to their own se
   await assert.rejects(client.owner('unloaded'), { code: 'no-client-found' });
 });
 
+test('a Tern chat keeps its native pause, compaction and resume off the other two servers', async t => {
+  const { localState, rolloutPath } = await fixture(t, { state: active });
+  const client = new Codex({ localState });
+  t.after(() => client.close());
+  const desktop = loadedServer(client.desktop, 'desktop-thread', idle);
+  const cli = loadedServer(client.daemon, 'cli-thread', active);
+  const ownerId = 'tern:11:22:33:44';
+  const actions = [];
+  client.tern.owner = async id => id === threadId ? ownerId : null;
+  client.tern.dispatch = async (state, method, params, isCurrent) => {
+    assert.equal(state.ownerClientId, ownerId);
+    assert.equal(state.threadId, threadId);
+    assert.equal(state.rolloutPath, rolloutPath);
+    assert.equal(isCurrent(), true);
+    actions.push([method, state.lastTurnId, params.input?.[0].text]);
+    if (method === 'turn/steer') return { turnId: params.expectedTurnId };
+    if (method === 'turn/start') return { turn: { id: 'continued' } };
+    return {};
+  };
+  await assert.rejects(client.steer(threadId, 'older', 'pause'), { code: 'stale-turn' });
+  const isCurrent = () => true;
+  assert.equal((await client.steer(threadId, active.turnId, 'pause', { isCurrent })).turnId, active.turnId);
+  await appendFile(rolloutPath, event('task_complete', active.turnId));
+  assert.equal((await client.compact(threadId, { expectedTurnId: active.turnId, isCurrent })).completed, false);
+  await appendFile(rolloutPath, event('task_started', 'compact') + event('task_complete', 'compact'));
+  await assert.rejects(client.resume(threadId, 'stale', { expectedTurnId: active.turnId }), { code: 'stale-turn' });
+  assert.equal((await client.resume(threadId, 'continue', { expectedTurnId: 'compact', isCurrent })).turnId, 'continued');
+  assert.deepEqual(actions, [
+    ['turn/steer', active.turnId, 'pause'],
+    ['thread/compact/start', active.turnId, undefined],
+    ['turn/start', 'compact', 'continue'],
+  ]);
+  assert.deepEqual([...desktop.actions, ...cli.actions], []);
+});
+
 test('a CLI-only session checks the exact turn and rejects a replaced daemon before dispatch', async t => {
   const { localState } = await fixture(t, { state: active });
   const client = new Codex({ localState });

@@ -12,7 +12,7 @@ Jevpact is a development preview for Codex desktop and the interactive Codex CLI
 
 ## Install
 
-For desktop threads, start the app through [Codex App Link](https://github.com/transcendr/slopware-skills/tree/main/plugins/codex-app-link). For CLI threads, use the native interactive CLI with its shared local daemon. Both can run at once. Jevpact checks which server in the selected `CODEX_HOME` has the thread loaded, targets its active turn by ID, and waits for the transcript to record native compaction before continuing.
+For desktop threads, start the app through [Codex App Link](https://github.com/transcendr/slopware-skills/tree/main/plugins/codex-app-link). Native interactive CLI threads use the shared local daemon. For Tern’s built-in Codex chats, install App Link’s [Tern window plugin](docs/install.md#tern-codex-chats). All three clients can run at once. Jevpact finds the owner in the selected `CODEX_HOME`, verifies the pause against the running turn, and waits for Codex to record native compaction before continuing.
 
 You need macOS, Codex, Node.js 22.13 or later, and a Jev API key from the [TypeSafe console](https://console.typesafe.ai/). The [TypeSafe API reference](https://api.typesafe.ai/docs) describes the hosted endpoint. Jevpact sends bounded task context to that endpoint for timing decisions.
 

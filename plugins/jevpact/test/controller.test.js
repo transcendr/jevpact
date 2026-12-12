@@ -21,7 +21,11 @@ class Reader extends EventEmitter {
   }
   snapshot() { return structuredClone(this.s); }
   async refresh() {}
-  update(patch) { Object.assign(this.s, patch); this.emit('change'); }
+  update(patch) {
+    if (patch.compactionGeneration > this.s.compactionGeneration) this.s.compactionTurnId = patch.turnId ?? this.s.turnId;
+    Object.assign(this.s, patch);
+    this.emit('change');
+  }
   markPrompted(turnId) { this.prompted = turnId; }
 }
 function make(t, overrides = {}) {
@@ -465,6 +469,108 @@ test('a completion timeout preserves uncertainty and releases its listener', asy
   assert.equal(reader.listenerCount('change'), 1);
   assert.deepEqual(actions, ['compact']);
 });
+
+async function requestedCompaction(t, { active = true, resume = true } = {}) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const task = make(t);
+  const { reader, controller, actions, codex } = task;
+  const diagnostics = [];
+  controller.on('diagnostic', e => diagnostics.push(e));
+  reader.update({ userEpoch: 14, compactionGeneration: 4, modelContextWindow: 570000, inputTokens: 214997 });
+  await pauseParent(reader, controller);
+  if (!resume) controller.evaluate = async () => ({ answers: clearContinuation({ continuation: { choice: 'no' } }) });
+  codex.resume = async (id, text, context) => {
+    assert.equal(context.expectedTurnId, 'native-compact');
+    assert.equal(context.isCurrent(), true);
+    actions.push('resume');
+  };
+  const tick = controller.tick();
+  await nextTask();
+  assert.equal(controller.log.at(-1).event, 'compaction-requested');
+  assert.equal(controller.log.at(-1).resume, resume);
+  const hook = (hook_event_name, turn_id = 'native-compact') =>
+    controller.hook({ session_id: 'thread', hook_event_name, turn_id });
+  if (active) reader.update({ turnStatus: 'active', turnId: 'native-compact' });
+  hook('PreCompact');
+  t.mock.timers.tick(300_000);
+  await nextTask();
+  const compacted = { compactionGeneration: 5, inputTokens: null, requestsSinceCompaction: 0, turnId: 'native-compact' };
+  return { ...task, tick, diagnostics, hook, compacted };
+}
+
+test('a 434079 ms native compaction stays owned past the five-minute deadline and resumes once', async t => {
+  const { reader, controller, actions, tick, diagnostics, hook, compacted } = await requestedCompaction(t);
+  assert.equal(controller.state, 'compacting');
+  assert.equal(controller.view().recoveryRequired, null);
+  const evaluationId = controller.pending.evaluationId;
+  assert.ok(evaluationId);
+  t.mock.timers.tick(434_079 - 300_000);
+  reader.update(compacted);
+  hook('PostCompact');
+  await nextTask();
+  assert.deepEqual(actions, ['compact'], 'PostCompact precedes the native task_complete');
+  reader.update({ turnStatus: 'idle' });
+  await tick;
+  assert.deepEqual(actions, ['compact', 'resume']);
+  const observed = diagnostics.findLast(e => e.event === 'native-compaction-observed');
+  assert.equal(observed.origin, 'during-jevpact-operation');
+  assert.equal(observed.evaluationId, evaluationId);
+  assert.equal(controller.state, 'observing');
+  assert.equal(reader.listenerCount('change'), 1);
+});
+
+test('a timeout with a known turn reconciles only after both native completion and matching PostCompact', async t => {
+  const { reader, controller, actions, tick, diagnostics, hook, compacted } = await requestedCompaction(t, { active: false });
+  await tick;
+  assert.equal(controller.view().recoveryRequired.reason, 'compaction-timeout');
+  const evaluationId = controller.pending.evaluationId;
+  reader.update({ ...compacted, turnStatus: 'idle' });
+  hook('PostCompact', 'unrelated');
+  await controller.tick();
+  assert.deepEqual(actions, ['compact']);
+  hook('PostCompact');
+  await controller.tick();
+  hook('PostCompact');
+  await controller.tick();
+  assert.deepEqual(actions, ['compact', 'resume']);
+  assert.equal(controller.view().recoveryRequired, null);
+  const observed = diagnostics.findLast(e => e.event === 'native-compaction-observed');
+  assert.equal(observed.origin, 'during-jevpact-operation');
+  assert.equal(observed.evaluationId, evaluationId);
+  assert.equal(diagnostics.find(e => e.event === 'resumed').evaluationId, evaluationId);
+});
+
+test('a late native finish preserves the decision to leave completed work idle', async t => {
+  const { reader, controller, actions, tick, hook, compacted } = await requestedCompaction(t, { active: false, resume: false });
+  await tick;
+  reader.update({ ...compacted, turnStatus: 'active' });
+  hook('PostCompact');
+  await controller.tick();
+  assert.equal(controller.state, 'recovery-required');
+  reader.update({ turnStatus: 'idle' });
+  await controller.tick();
+  assert.deepEqual(actions, ['compact']);
+  assert.equal(controller.log.at(-1).event, 'compacted');
+  assert.equal(controller.pending, null);
+});
+
+for (const reason of ['user input', 'changed epoch', 'interrupt', 'different turn', 'different generation', 'different compaction turn']) {
+  test('a timed-out compaction never resumes after ' + reason, async t => {
+    const { reader, controller, actions, tick, hook, compacted } = await requestedCompaction(t, { active: false });
+    await tick;
+    assert.equal(controller.view().recoveryRequired.reason, 'compaction-timeout');
+    if (reason === 'user input') hook('UserPromptSubmit');
+    if (reason === 'interrupt') hook('Interrupt');
+    if (reason === 'changed epoch') compacted.userEpoch = reader.s.userEpoch + 1;
+    if (reason === 'different turn') compacted.turnId = 'another-turn';
+    if (reason === 'different generation') compacted.compactionGeneration++;
+    if (reason === 'different compaction turn') compacted.compactionTurnId = 'other';
+    reader.update({ ...compacted, turnStatus: 'idle' });
+    hook('PostCompact');
+    await controller.tick();
+    assert.deepEqual(actions, ['compact']);
+  });
+}
 
 test('new direction during resume status prevents continuation before epoch advances', async t => {
   const { reader, codex, controller, actions } = make(t);
