@@ -8,11 +8,13 @@ Jevpact is an open-source, local Codex plugin that watches the shape of ongoing 
 
 Free forever ♡ · by [Slopware Engineer](https://x.com/aienginerd). The plugin is free; a TypeSafe Jev API account may have its own charges.
 
-Jevpact is a development preview for macOS Codex desktop. Its timing policy is still being evaluated; the tested private desktop interface and transcript shape may change in later Codex builds. It does not promise fewer tokens, better task outcomes, or support on web and mobile Codex.
+Jevpact is a development preview for Codex desktop and the interactive Codex CLI on macOS. Its timing policy is still being evaluated. The server interface and transcript format may change in later Codex builds. It does not promise fewer tokens, better task outcomes, or support on web and mobile Codex.
 
 ## Install
 
-You need macOS, the Codex desktop app, Node.js 22.13 or later, and a Jev API key from the [TypeSafe console](https://console.typesafe.ai/). The [TypeSafe API reference](https://api.typesafe.ai/docs) describes the hosted endpoint. Jevpact sends bounded task context to that endpoint for timing decisions.
+For desktop threads, start the app through [Codex App Link](https://github.com/transcendr/slopware-skills/tree/main/plugins/codex-app-link). Native interactive CLI threads use the shared local daemon. For Tern’s built-in Codex chats, install App Link’s [Tern window plugin](docs/install.md#tern-codex-chats). All three clients can run at once. Jevpact finds the owner in the selected `CODEX_HOME`, verifies the pause against the running turn, and waits for Codex to record native compaction before continuing.
+
+You need macOS, Codex, Node.js 22.13 or later, and a Jev API key from the [TypeSafe console](https://console.typesafe.ai/). The [TypeSafe API reference](https://api.typesafe.ai/docs) describes the hosted endpoint. Jevpact sends bounded task context to that endpoint for timing decisions.
 
 After the public repository is available:
 

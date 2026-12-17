@@ -371,3 +371,149 @@ test('invalidation after the idle check still prevents compact and resume dispat
     assert.equal(seen.some(m => m.method.startsWith('thread-follower-')), false);
   }
 });
+
+function loadedServer(server, id, state) {
+  server.ownerId = server.kind + ':fixture';
+  const actions = [];
+  const turn = { id: state.turnId, status: state.turnStatus === 'active' ? 'inProgress' : 'completed' };
+  const responses = {
+    'turn/steer': { turnId: turn.id },
+    'turn/start': { turn: { id: 'continued' } },
+    'thread/compact/start': {},
+  };
+  server.request = async (method, params, mutation) => {
+    if (method === 'thread/loaded/list') return params.cursor ? { data: [id] } : { data: [], nextCursor: 'next' };
+    if (method === 'thread/turns/list') {
+      assert.deepEqual(params, { threadId: id, limit: 1, sortDirection: 'desc' });
+      return { data: [turn] };
+    }
+    assert.equal(mutation, true);
+    assert.equal(params.threadId, id);
+    actions.push({ method, params });
+    return responses[method];
+  };
+  return { actions, turn, responses };
+}
+
+async function desktopFixture(t, state = active) {
+  const { localState } = await fixture(t, { state });
+  const client = new Codex({ localState });
+  t.after(() => client.close());
+  return { client, ...loadedServer(client.desktop, threadId, state) };
+}
+
+test('one controller routes simultaneous desktop and CLI threads to their own servers', async t => {
+  const { localState, rolloutPath } = await fixture(t, { state: active });
+  const client = new Codex({ localState });
+  t.after(() => client.close());
+  const desktop = loadedServer(client.desktop, 'other-thread', idle);
+  const cli = loadedServer(client.daemon, threadId, active);
+  const [ownerId, pause] = await Promise.all([
+    client.owner('other-thread'), client.steer(threadId, active.turnId, 'pause'),
+  ]);
+  assert.equal(ownerId, 'app-link:fixture');
+  assert.equal(pause.ownerClientId, 'daemon:fixture');
+  assert.equal(pause.turnId, active.turnId);
+  assert.equal(cli.actions[0].params.expectedTurnId, active.turnId);
+  await appendFile(rolloutPath, event('task_complete', active.turnId));
+  cli.turn.status = 'completed';
+  const context = { expectedTurnId: active.turnId };
+  assert.equal((await client.compact(threadId, context)).completed, false);
+  assert.equal((await client.resume(threadId, 'continue', context)).turnId, 'continued');
+  assert.deepEqual(cli.actions.map(a => a.method), ['turn/steer', 'thread/compact/start', 'turn/start']);
+  assert.deepEqual(desktop.actions, []);
+  await assert.rejects(client.owner('unloaded'), { code: 'no-client-found' });
+});
+
+test('a Tern chat keeps its native pause, compaction and resume off the other two servers', async t => {
+  const { localState, rolloutPath } = await fixture(t, { state: active });
+  const client = new Codex({ localState });
+  t.after(() => client.close());
+  const desktop = loadedServer(client.desktop, 'desktop-thread', idle);
+  const cli = loadedServer(client.daemon, 'cli-thread', active);
+  const ownerId = 'tern:11:22:33:44';
+  const actions = [];
+  client.tern.owner = async id => id === threadId ? ownerId : null;
+  client.tern.dispatch = async (state, method, params, isCurrent) => {
+    assert.equal(state.ownerClientId, ownerId);
+    assert.equal(state.threadId, threadId);
+    assert.equal(state.rolloutPath, rolloutPath);
+    assert.equal(isCurrent(), true);
+    actions.push([method, state.lastTurnId, params.input?.[0].text]);
+    if (method === 'turn/steer') return { turnId: params.expectedTurnId };
+    if (method === 'turn/start') return { turn: { id: 'continued' } };
+    return {};
+  };
+  await assert.rejects(client.steer(threadId, 'older', 'pause'), { code: 'stale-turn' });
+  const isCurrent = () => true;
+  assert.equal((await client.steer(threadId, active.turnId, 'pause', { isCurrent })).turnId, active.turnId);
+  await appendFile(rolloutPath, event('task_complete', active.turnId));
+  assert.equal((await client.compact(threadId, { expectedTurnId: active.turnId, isCurrent })).completed, false);
+  await appendFile(rolloutPath, event('task_started', 'compact') + event('task_complete', 'compact'));
+  await assert.rejects(client.resume(threadId, 'stale', { expectedTurnId: active.turnId }), { code: 'stale-turn' });
+  assert.equal((await client.resume(threadId, 'continue', { expectedTurnId: 'compact', isCurrent })).turnId, 'continued');
+  assert.deepEqual(actions, [
+    ['turn/steer', active.turnId, 'pause'],
+    ['thread/compact/start', active.turnId, undefined],
+    ['turn/start', 'compact', 'continue'],
+  ]);
+  assert.deepEqual([...desktop.actions, ...cli.actions], []);
+});
+
+test('a CLI-only session checks the exact turn and rejects a replaced daemon before dispatch', async t => {
+  const { localState } = await fixture(t, { state: active });
+  const client = new Codex({ localState });
+  t.after(() => client.close());
+  const cli = loadedServer(client.daemon, threadId, active);
+  assert.equal(await client.connect(), client);
+  assert.equal((await client.status(threadId)).ownerClientId, 'daemon:fixture');
+  assert.equal(client.socket, null);
+  cli.turn.id = 'later-turn';
+  await assert.rejects(client.steer(threadId, active.turnId, 'pause'), { code: 'stale-turn' });
+  cli.turn.id = active.turnId;
+  await assert.rejects(client.steer(threadId, active.turnId, 'pause', { isCurrent: () => {
+    client.daemon.ownerId = 'daemon:replacement';
+    return true;
+  } }), { code: 'disconnected' });
+  assert.deepEqual(cli.actions, []);
+});
+
+test('desktop pause requires the active native turn and never retries a mismatched receipt', async t => {
+  const { client, actions, turn, responses } = await desktopFixture(t);
+  turn.id = 'later-turn';
+  await assert.rejects(client.steer(threadId, 'active-turn', 'pause'), { code: 'stale-turn' });
+  assert.equal(actions.length, 0);
+  turn.id = 'active-turn';
+  responses['turn/steer'] = { turnId: 'different-turn' };
+  await assert.rejects(client.steer(threadId, 'active-turn', 'pause'), { code: 'invalid-steer-response', ambiguous: true });
+  assert.deepEqual(actions.map(a => a.method), ['turn/steer']);
+  assert.equal(actions[0].params.expectedTurnId, 'active-turn');
+  assert.equal(actions[0].params.input[0].text, 'pause');
+});
+
+test('desktop compaction acknowledges a request only; resume requires an unchanged idle turn', async t => {
+  const { client, actions, turn } = await desktopFixture(t, idle);
+  const context = { expectedTurnId: turn.id };
+  assert.equal((await client.compact(threadId, context)).completed, false);
+  turn.status = 'inProgress';
+  await assert.rejects(client.resume(threadId, 'continue', context), { code: 'thread-not-idle' });
+  turn.status = 'completed';
+  let checks = 0;
+  await assert.rejects(client.resume(threadId, 'continue', { ...context, isCurrent: () => ++checks === 1 }), { code: 'stale-action' });
+  assert.equal((await client.resume(threadId, 'continue', context)).turnId, 'continued');
+  assert.deepEqual(actions.map(a => a.method), ['thread/compact/start', 'turn/start']);
+  assert.deepEqual(actions[0].params, { threadId });
+  assert.equal(actions[1].params.input[0].text, 'continue');
+});
+
+test('losing an App Link connection after dispatch leaves the mutation ambiguous', async t => {
+  const client = new Codex();
+  t.after(() => client.close());
+  const server = client.desktop;
+  const writes = [];
+  server.socket = { writable: true, write: data => writes.push(data), destroy() {} };
+  const pending = server.request('thread/compact/start', { threadId }, true);
+  server.disconnect(server.socket);
+  await assert.rejects(pending, { code: 'disconnected', ambiguous: true });
+  assert.equal(writes.length, 1);
+});

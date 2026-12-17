@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { Controller, DEFER_TEXT } from '../src/controller.js';
+import { Controller, DEFER_TEXT, RESUME_TEXT } from '../src/controller.js';
 import { reduceHook } from '../src/hook.js';
 import { resolveKey } from '../src/credentials.js';
 import { decide } from '../src/policy.js';
@@ -21,7 +21,11 @@ class Reader extends EventEmitter {
   }
   snapshot() { return structuredClone(this.s); }
   async refresh() {}
-  update(patch) { Object.assign(this.s, patch); this.emit('change'); }
+  update(patch) {
+    if (patch.compactionGeneration > this.s.compactionGeneration) this.s.compactionTurnId = patch.turnId ?? this.s.turnId;
+    Object.assign(this.s, patch);
+    this.emit('change');
+  }
   markPrompted(turnId) { this.prompted = turnId; }
 }
 function make(t, overrides = {}) {
@@ -330,16 +334,25 @@ test('pause assessment uses the final answer after intermediate commentary', asy
   await tick;
 });
 
-test('unknown deferral enters recovery instead of silently canceling a paused task', async t => {
-  const { reader, controller, actions } = make(t);
-  await pauseParent(reader, controller);
-  controller.evaluate = async () => ({ answers: clearContinuation({
-    deferral: { choice: 'unknown', probability: 0.9, confidence: 0.8 },
-  }) });
-  await controller.tick();
-  assert.deepEqual(actions, []);
-  assert.equal(controller.state, 'recovery-required');
-  assert.equal(controller.view().recoveryRequired.reason, 'deferral-uncertain');
+test('unknown deferral compacts and resumes with normal resume text', async t => {
+  for (const kind of ['semantic', 'pressure']) {
+    const { reader, codex, controller, actions } = make(t, { decide: () => ({ action: 'checkpoint', kind }) });
+    const resumed = [];
+    codex.resume = async (_id, text) => { actions.push('resume'); resumed.push(text); };
+    await pauseParent(reader, controller);
+    controller.evaluate = async () => ({ answers: clearContinuation({
+      deferral: { choice: 'unknown', probability: 0.9, confidence: 0.8 },
+    }) });
+    const tick = controller.tick();
+    await nextTask();
+    assert.deepEqual(actions, ['compact']);
+    reader.update({ compactionGeneration: 1, turnId: 'compact-turn', turnStatus: 'idle' });
+    await tick;
+    assert.deepEqual(actions, ['compact', 'resume']);
+    assert.deepEqual(resumed, [RESUME_TEXT]);
+    assert.equal(controller.state, 'observing');
+    assert.equal(controller.pending, null);
+  }
 });
 
 test('a selected low-score continuation resumes only after native compaction completes', async t => {
@@ -456,6 +469,108 @@ test('a completion timeout preserves uncertainty and releases its listener', asy
   assert.equal(reader.listenerCount('change'), 1);
   assert.deepEqual(actions, ['compact']);
 });
+
+async function requestedCompaction(t, { active = true, resume = true } = {}) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const task = make(t);
+  const { reader, controller, actions, codex } = task;
+  const diagnostics = [];
+  controller.on('diagnostic', e => diagnostics.push(e));
+  reader.update({ userEpoch: 14, compactionGeneration: 4, modelContextWindow: 570000, inputTokens: 214997 });
+  await pauseParent(reader, controller);
+  if (!resume) controller.evaluate = async () => ({ answers: clearContinuation({ continuation: { choice: 'no' } }) });
+  codex.resume = async (id, text, context) => {
+    assert.equal(context.expectedTurnId, 'native-compact');
+    assert.equal(context.isCurrent(), true);
+    actions.push('resume');
+  };
+  const tick = controller.tick();
+  await nextTask();
+  assert.equal(controller.log.at(-1).event, 'compaction-requested');
+  assert.equal(controller.log.at(-1).resume, resume);
+  const hook = (hook_event_name, turn_id = 'native-compact') =>
+    controller.hook({ session_id: 'thread', hook_event_name, turn_id });
+  if (active) reader.update({ turnStatus: 'active', turnId: 'native-compact' });
+  hook('PreCompact');
+  t.mock.timers.tick(300_000);
+  await nextTask();
+  const compacted = { compactionGeneration: 5, inputTokens: null, requestsSinceCompaction: 0, turnId: 'native-compact' };
+  return { ...task, tick, diagnostics, hook, compacted };
+}
+
+test('a 434079 ms native compaction stays owned past the five-minute deadline and resumes once', async t => {
+  const { reader, controller, actions, tick, diagnostics, hook, compacted } = await requestedCompaction(t);
+  assert.equal(controller.state, 'compacting');
+  assert.equal(controller.view().recoveryRequired, null);
+  const evaluationId = controller.pending.evaluationId;
+  assert.ok(evaluationId);
+  t.mock.timers.tick(434_079 - 300_000);
+  reader.update(compacted);
+  hook('PostCompact');
+  await nextTask();
+  assert.deepEqual(actions, ['compact'], 'PostCompact precedes the native task_complete');
+  reader.update({ turnStatus: 'idle' });
+  await tick;
+  assert.deepEqual(actions, ['compact', 'resume']);
+  const observed = diagnostics.findLast(e => e.event === 'native-compaction-observed');
+  assert.equal(observed.origin, 'during-jevpact-operation');
+  assert.equal(observed.evaluationId, evaluationId);
+  assert.equal(controller.state, 'observing');
+  assert.equal(reader.listenerCount('change'), 1);
+});
+
+test('a timeout with a known turn reconciles only after both native completion and matching PostCompact', async t => {
+  const { reader, controller, actions, tick, diagnostics, hook, compacted } = await requestedCompaction(t, { active: false });
+  await tick;
+  assert.equal(controller.view().recoveryRequired.reason, 'compaction-timeout');
+  const evaluationId = controller.pending.evaluationId;
+  reader.update({ ...compacted, turnStatus: 'idle' });
+  hook('PostCompact', 'unrelated');
+  await controller.tick();
+  assert.deepEqual(actions, ['compact']);
+  hook('PostCompact');
+  await controller.tick();
+  hook('PostCompact');
+  await controller.tick();
+  assert.deepEqual(actions, ['compact', 'resume']);
+  assert.equal(controller.view().recoveryRequired, null);
+  const observed = diagnostics.findLast(e => e.event === 'native-compaction-observed');
+  assert.equal(observed.origin, 'during-jevpact-operation');
+  assert.equal(observed.evaluationId, evaluationId);
+  assert.equal(diagnostics.find(e => e.event === 'resumed').evaluationId, evaluationId);
+});
+
+test('a late native finish preserves the decision to leave completed work idle', async t => {
+  const { reader, controller, actions, tick, hook, compacted } = await requestedCompaction(t, { active: false, resume: false });
+  await tick;
+  reader.update({ ...compacted, turnStatus: 'active' });
+  hook('PostCompact');
+  await controller.tick();
+  assert.equal(controller.state, 'recovery-required');
+  reader.update({ turnStatus: 'idle' });
+  await controller.tick();
+  assert.deepEqual(actions, ['compact']);
+  assert.equal(controller.log.at(-1).event, 'compacted');
+  assert.equal(controller.pending, null);
+});
+
+for (const reason of ['user input', 'changed epoch', 'interrupt', 'different turn', 'different generation', 'different compaction turn']) {
+  test('a timed-out compaction never resumes after ' + reason, async t => {
+    const { reader, controller, actions, tick, hook, compacted } = await requestedCompaction(t, { active: false });
+    await tick;
+    assert.equal(controller.view().recoveryRequired.reason, 'compaction-timeout');
+    if (reason === 'user input') hook('UserPromptSubmit');
+    if (reason === 'interrupt') hook('Interrupt');
+    if (reason === 'changed epoch') compacted.userEpoch = reader.s.userEpoch + 1;
+    if (reason === 'different turn') compacted.turnId = 'another-turn';
+    if (reason === 'different generation') compacted.compactionGeneration++;
+    if (reason === 'different compaction turn') compacted.compactionTurnId = 'other';
+    reader.update({ ...compacted, turnStatus: 'idle' });
+    hook('PostCompact');
+    await controller.tick();
+    assert.deepEqual(actions, ['compact']);
+  });
+}
 
 test('new direction during resume status prevents continuation before epoch advances', async t => {
   const { reader, codex, controller, actions } = make(t);
@@ -621,15 +736,26 @@ test('new user direction or stop during post-pause classification forbids both m
   }
 });
 
-test('a failed post-pause classification leaves explicit recovery instead of dropping the paused worker', async t => {
-  const { reader, controller, actions } = make(t);
-  await pauseParent(reader, controller);
-  controller.evaluate = async () => { throw Object.assign(new Error('private provider body'), { code: 'provider-timeout' }); };
-  await controller.tick();
-  assert.equal(controller.state, 'recovery-required');
-  assert.equal(controller.view().recoveryRequired.continuationMayBePaused, true);
-  assert.equal(JSON.stringify(controller.log).includes('private provider body'), false);
-  assert.deepEqual(actions, []);
+test('a failed post-pause classification compacts and resumes without leaking provider bodies', async t => {
+  for (const kind of ['pressure', 'semantic']) {
+    for (const code of ['jev-http-402', 'jev-http-500', 'provider-timeout', 'jev-invalid-response']) {
+      const { reader, codex, controller, actions } = make(t, { decide: () => ({ action: 'checkpoint', kind }) });
+      const resumed = [];
+      codex.resume = async (_id, text) => { actions.push('resume'); resumed.push(text); };
+      await pauseParent(reader, controller);
+      controller.evaluate = async () => { throw Object.assign(new Error('private provider body'), { code }); };
+      const tick = controller.tick();
+      await nextTask();
+      assert.deepEqual(actions, ['compact']);
+      reader.update({ compactionGeneration: 1, turnId: 'compact-turn', turnStatus: 'idle' });
+      await tick;
+      assert.deepEqual(actions, ['compact', 'resume']);
+      assert.deepEqual(resumed, [RESUME_TEXT]);
+      assert.equal(controller.state, 'observing');
+      assert.equal(controller.pending, null);
+      assert.equal(JSON.stringify(controller.log).includes('private provider body'), false);
+    }
+  }
 });
 
 test('deferred continuation still requires the matching native idle state', async t => {
@@ -647,19 +773,26 @@ test('deferred continuation still requires the matching native idle state', asyn
   }
 });
 
-test('activity changing during post-pause assessment surfaces stale continuation without resuming', async t => {
-  const { reader, controller, actions } = make(t);
+test('stale post-pause assessment ignores stale answers and compacts and resumes', async t => {
+  const { reader, codex, controller, actions } = make(t);
+  const resumed = [];
+  codex.resume = async (_id, text) => { actions.push('resume'); resumed.push(text); };
   await pauseParent(reader, controller);
   const response = deferred();
   controller.evaluate = () => response.promise;
   const tick = controller.tick();
   await nextTask();
-  reader.update({ revision: reader.s.revision + 1, latestOmittedActivity: { sequence: 99 } });
-  response.resolve({ answers: clearContinuation() });
+  reader.update({ revision: reader.s.revision + 1 });
+  response.resolve({ answers: clearContinuation({ deferral: { choice: 'yes' }, continuation: { choice: 'no' } }) });
+  await nextTask();
+  assert.deepEqual(actions, ['compact']);
+  reader.update({ compactionGeneration: 1, turnId: 'compact-turn', turnStatus: 'idle' });
   await tick;
-  assert.deepEqual(actions, []);
-  assert.equal(controller.state, 'recovery-required');
-  assert.equal(controller.view().recoveryRequired.reason, 'pause-continuation-stale');
+  assert.deepEqual(actions, ['compact', 'resume']);
+  assert.deepEqual(resumed, [RESUME_TEXT]);
+  assert.equal(controller.state, 'observing');
+  assert.equal(controller.pending, null);
+  assert.ok(controller.log.some(item => item.event === 'pause-checked' && item.changed === true));
 });
 
 test('a trailing event with no new evidence during post-pause assessment does not strand the pause', async t => {
@@ -963,29 +1096,128 @@ test('deterministic pressure asks for the exact-turn pause without awaiting unav
   assert.equal(controller.log.find(item => item.event === 'assessed').signals, null);
 });
 
-test('unknown continuation requires recovery even under pressure', async t => {
+test('unknown continuation compacts and resumes for both semantic and pressure pauses', async t => {
   for (const kind of ['semantic', 'pressure']) {
-    const { reader, controller, actions } = make(t, { decide: () => ({ action: 'checkpoint', kind }) });
+    const { reader, codex, controller, actions } = make(t, { decide: () => ({ action: 'checkpoint', kind }) });
+    const resumed = [];
+    codex.resume = async (_id, text) => { actions.push('resume'); resumed.push(text); };
     await pauseParent(reader, controller);
     controller.evaluate = async () => ({ answers: clearContinuation({
       continuation: { choice: 'unknown', probability: 0.9, confidence: 0.8 },
     }) });
-    await controller.tick();
-    assert.deepEqual(actions, []);
-    assert.equal(controller.state, 'recovery-required');
-    assert.equal(controller.view().recoveryRequired.reason, 'continuation-uncertain');
-    assert.equal(controller.view().recoveryRequired.continuationMayBePaused, true);
+    const tick = controller.tick();
+    await nextTask();
+    assert.deepEqual(actions, ['compact']);
+    reader.update({ compactionGeneration: 1, turnId: 'compact-turn', turnStatus: 'idle' });
+    await tick;
+    assert.deepEqual(actions, ['compact', 'resume']);
+    assert.deepEqual(resumed, [RESUME_TEXT]);
+    assert.equal(controller.state, 'observing');
+    assert.equal(controller.pending, null);
   }
 });
 
-test('native idle without a visible ordinary wrap-up reports missing continuation evidence', async t => {
-  const { reader, controller, actions } = make(t);
-  await pauseParent(reader, controller);
-  reader.s.messages = [];
+test('missing or truncated wrap-up after delivered pause compacts and resumes without calling evaluator', async t => {
+  const cases = [
+    [],
+    [{ role: 'assistant', phase: 'final', turnId: 'turn-1', sequence: 10, text: 'Truncated wrap-up.', truncated: true }],
+    [{ role: 'assistant', phase: 'final', turnId: 'turn-1', sequence: 10, text: '[earlier text omitted] tail' }],
+  ];
+  for (const kind of ['pressure', 'semantic']) {
+    for (const messages of cases) {
+      let evalCalls = 0;
+      const { reader, codex, controller, actions } = make(t, { decide: () => ({ action: 'checkpoint', kind }) });
+      const resumed = [];
+      codex.resume = async (_id, text) => { actions.push('resume'); resumed.push(text); };
+      await pauseParent(reader, controller);
+      reader.s.messages = messages;
+      controller.evaluate = async () => { evalCalls++; return { answers: clearContinuation() }; };
+      const tick = controller.tick();
+      await nextTask();
+      assert.equal(evalCalls, 0);
+      assert.deepEqual(actions, ['compact']);
+      reader.update({ compactionGeneration: 1, turnId: 'compact-turn', turnStatus: 'idle' });
+      await tick;
+      assert.deepEqual(actions, ['compact', 'resume']);
+      assert.deepEqual(resumed, [RESUME_TEXT]);
+      assert.equal(controller.state, 'observing');
+      assert.equal(controller.pending, null);
+    }
+  }
+});
+
+test('pressure pause compacts even when evaluator returns deferral yes', async t => {
+  for (const continuation of ['yes', 'no']) {
+    const { reader, codex, controller, actions } = make(t, { decide: () => ({ action: 'checkpoint', kind: 'pressure' }) });
+    const resumed = [];
+    codex.resume = async (_id, text) => { actions.push('resume'); resumed.push(text); };
+    await pauseParent(reader, controller);
+    controller.evaluate = async () => ({ answers: clearContinuation({
+      deferral: { choice: 'yes', probability: 0.95, confidence: 0.8 },
+      continuation: { choice: continuation, probability: 0.95, confidence: 0.8 },
+    }) });
+    const tick = controller.tick();
+    await nextTask();
+    assert.deepEqual(actions, ['compact']);
+    assert.ok(controller.log.some(item => item.event === 'pressure-fallback'));
+    assert.ok(!controller.log.some(item => item.event === 'checkpoint-withdrawn'));
+    reader.update({ compactionGeneration: 1, turnId: 'compact-turn', turnStatus: 'idle' });
+    await tick;
+    assert.deepEqual(actions, continuation === 'yes' ? ['compact', 'resume'] : ['compact']);
+    assert.deepEqual(resumed, continuation === 'yes' ? [RESUME_TEXT] : []);
+    assert.equal(controller.state, 'observing');
+    assert.equal(controller.pending, null);
+  }
+});
+
+test('adopted native compaction resumes once without double-compacting when evaluator fails or wrap-up is missing', async t => {
+  for (const mode of ['jev-http-402', 'unknown', 'missing-wrapup']) {
+    const { reader, codex, controller, actions } = make(t, { decide: () => ({ action: 'checkpoint', kind: 'pressure' }) });
+    const resumed = [];
+    codex.resume = async (_id, text) => { actions.push('resume'); resumed.push(text); };
+    await controller.tick();
+    controller.hook({ session_id: 'thread', hook_event_name: 'PreCompact', trigger: 'auto' });
+    reader.update({ compactionGeneration: 1 });
+    reader.update({ turnStatus: 'idle', messages: mode === 'missing-wrapup' ? [] : [{ role: 'assistant', phase: 'final', turnId: 'turn-1', sequence: 10, text: 'Saved next step.' }] });
+    if (mode === 'jev-http-402') {
+      controller.evaluate = async () => { throw Object.assign(new Error('Payment required'), { code: 'jev-http-402' }); };
+    } else if (mode === 'unknown') {
+      controller.evaluate = async () => ({ answers: clearContinuation({ continuation: { choice: 'unknown' } }) });
+    } else {
+      controller.evaluate = async () => { throw new Error('Should not call evaluator without wrap-up'); };
+    }
+    await controller.tick();
+    assert.deepEqual(actions, ['resume']);
+    assert.deepEqual(resumed, [RESUME_TEXT]);
+    assert.equal(controller.state, 'observing');
+    assert.equal(controller.pending, null);
+  }
+});
+
+test('deterministic pressure pause compacts and resumes end-to-end during a Jev 402 outage', async t => {
+  let evalCalls = 0;
+  const { reader, codex, controller, actions, pauses } = make(t, {
+    decide,
+    evaluate: async () => { evalCalls++; throw Object.assign(new Error('Jev HTTP 402'), { code: 'jev-http-402' }); },
+  });
+  const resumed = [];
+  codex.resume = async (_id, text) => { actions.push('resume'); resumed.push(text); };
+  reader.s.inputTokens = 410000;
   await controller.tick();
-  assert.deepEqual(actions, []);
-  assert.equal(controller.state, 'recovery-required');
-  assert.equal(controller.view().recoveryRequired.reason, 'pause-wrapup-unavailable');
+  assert.equal(evalCalls, 0);
+  assert.equal(pauses.length, 1);
+  assert.equal(controller.state, 'awaiting-idle');
+  reader.update({ turnStatus: 'idle', messages: [{ role: 'assistant', phase: 'final', turnId: 'turn-1', sequence: 10, text: 'Paused cleanly; next action saved.' }] });
+  const tick = controller.tick();
+  await nextTask();
+  assert.equal(evalCalls, 1);
+  assert.deepEqual(actions, ['compact']);
+  reader.update({ compactionGeneration: 1, turnId: 'compact-turn', turnStatus: 'idle' });
+  await tick;
+  assert.deepEqual(actions, ['compact', 'resume']);
+  assert.deepEqual(resumed, [RESUME_TEXT]);
+  assert.equal(controller.state, 'observing');
+  assert.equal(controller.pending, null);
 });
 
 
@@ -1088,4 +1320,16 @@ test('status counts each request-identity gate check and refusal', async t => {
   reader.s.inputTokens = 100;
   await controller.tick();
   assert.deepEqual(controller.view().identityGate, { checks: 3, blocked: 2 });
+});
+
+test('pressure cannot steer between task_started and the initial prompt', async t => {
+  const { reader, controller, pauses } = make(t, { decide: () => ({ action: 'checkpoint', kind: 'pressure' }) });
+  reader.update({ awaitingTurnInput: true });
+  await controller.tick();
+  assert.equal(pauses.length, 0);
+  reader.update({ awaitingTurnInput: false, userEpoch: 2 });
+  await controller.tick();
+  assert.equal(pauses.length, 1);
+  reader.update({ userEpoch: 3 });
+  assert.equal(controller.pending, null, 'a later correction still cancels compaction');
 });

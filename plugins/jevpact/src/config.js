@@ -32,7 +32,7 @@ export const SETTINGS = Object.freeze({
   pauseMessage: message(body(PAUSE_TEXT, PAUSE_PREFIX), 'Message body sent when an active task is asked to pause.'),
   resumeMessage: message(body(RESUME_TEXT, RESUME_PREFIX), 'Message body sent after native compaction when work can continue.'),
   deferMessage: message(body(DEFER_TEXT, PAUSE_PREFIX), 'Message body sent when a pause is withdrawn and work can continue.'),
-  compactionTimeoutMs: integer(300_000, 1_000, 3_600_000, 'Deadline for observing native compaction completion.'),
+  compactionTimeoutMs: integer(300_000, 1_000, 3_600_000, 'Report missing completion after this interval unless the requested native compaction turn is still active.'),
   debounceMs: integer(80, 0, 60_000, 'Delay before processing changed task state.'),
   watchTranscript: boolean(true, 'Watch the rollout file for changes; disabling it makes expected-task health checks report unwatched.'),
   allowHookFallback: boolean(true, 'Use lifecycle hooks if the file watcher fails.'),

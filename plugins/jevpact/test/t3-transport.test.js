@@ -208,6 +208,23 @@ test('full controller cycle waits for native compaction and successful run termi
   assert.equal(f.c.log.filter(e => e.event === 'resumed').length, 1); assert.equal(f.commands.length, 3);
 });
 
+test('a different completed run cannot authorize the T3 compaction receipt to resume', async t => {
+  const f = await pause(t);
+  const tick = f.c.tick(); await turn(); f.deliver('compact'); await turn();
+  f.reader.update({ runId: 'other', turnId: 'other', turnStatus: 'idle', compactionGeneration: 1,
+    compactionItemId: 'other-item', compactionRunId: 'other', compactionRunStatus: 'completed' });
+  await tick;
+  assert.deepEqual(f.commands.map(c => c.action), ['pause', 'compact']);
+  assert.equal(f.c.log.at(-1).event, 'left-idle');
+});
+
+test('T3 keeps an uncertain pause in recovery until the user directs it', async t => {
+  const f = await pause(t, { deferral: { choice: 'no' }, continuation: { choice: 'unknown' } });
+  await f.c.tick();
+  assert.equal(f.c.view().recoveryRequired.reason, 'continuation-uncertain');
+  assert.deepEqual(f.commands.map(c => c.action), ['pause']);
+});
+
 test('deferral continues unfinished work once without issuing compaction', async t => {
   const f = await pause(t, { deferral: { choice: 'yes' }, continuation: { choice: 'yes' } });
   const tick = f.c.tick(); await turn(); assert.deepEqual(f.commands.map(c => c.action), ['pause', 'resume']);

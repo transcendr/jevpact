@@ -33,6 +33,23 @@ const PAUSE_RETRY_LIMIT = 2;
 const evaluationKey = s => `${stamp(s)}:${s.requests}:${s.messages?.findLast(m => m.role === 'assistant')?.sequence ?? ''}:${s.turnStatus}`;
 const cancelled = () => Object.assign(new Error('Controller action cancelled'), { code: 'action-cancelled' });
 const controlText = (prefix, body, fallback, context) => body == null ? fallback : `${prefix} ${renderMessageTemplate(body, context)}`;
+const timedOut = p => p?.failure?.stage === 'compaction-completion' && p.failure.reason === 'compaction-timeout';
+
+// The compact RPC acknowledges the request without returning the new turn ID.
+// Bind the first turn seen by the rollout or PreCompact before the wait expires.
+function bindCompaction(p, turnId) {
+  if (p?.compaction && !p.failure && turnId && turnId !== p.turnId) p.compaction.turnId ??= turnId;
+}
+
+function sameCompactionTurn(p, s) {
+  return !!p?.compaction?.turnId && p.compaction.turnId === s.turnId
+    && s.supported && !s.userStopped && s.userEpoch === p.userEpoch;
+}
+
+function observedCompaction(p, s) {
+  return sameCompactionTurn(p, s) && s.compactionGeneration === p.generation + 1
+    && (p.operationId ? s.compactionRunId ?? s.runId : s.compactionTurnId) === s.turnId;
+}
 
 /** Scheduling is driven by transcript changes and lifecycle hooks, never a polling loop. */
 export class Controller extends EventEmitter {
@@ -49,13 +66,7 @@ export class Controller extends EventEmitter {
     this.observedGeneration = reader.snapshot().compactionGeneration;
     this.onChange = () => {
       const s = this.reader.snapshot();
-      if (s.compactionGeneration > this.observedGeneration) {
-        this.diagnose('native-compaction-observed', {
-          origin: this.state === 'compacting' ? 'during-jevpact-operation' : 'external',
-          previousGeneration: this.observedGeneration,
-        }, s);
-      }
-      this.observedGeneration = s.compactionGeneration;
+      this.observeCompaction(s);
       this.adoptObservedCompaction(s);
       if (this.pending?.delivered && !s.supported && !s.userStopped && s.userEpoch === this.pending.userEpoch) {
         if (this.state !== 'recovery-required') this.recover(this.pending, { code: 'transcript-unavailable' }, 'paused-observation');
@@ -130,6 +141,19 @@ export class Controller extends EventEmitter {
     if (s.turnStatus !== 'idle') return false;
     if (!p.operationId || !p.adoptedCompaction) return s.turnId === p.turnId;
     return s.compactionGeneration > p.initialGeneration && s.compactionRunStatus === 'completed';
+  }
+
+  observeCompaction(s) {
+    const p = this.pending;
+    if (this.state === 'compacting') bindCompaction(p, s.turnId);
+    if (s.compactionGeneration > this.observedGeneration) {
+      const owned = (this.state === 'compacting' || timedOut(p)) && observedCompaction(p, s);
+      this.diagnose('native-compaction-observed', {
+        origin: owned ? 'during-jevpact-operation' : 'external',
+        previousGeneration: this.observedGeneration,
+      }, s);
+    }
+    this.observedGeneration = s.compactionGeneration;
   }
 
   record(event, details = {}) {
@@ -234,17 +258,30 @@ export class Controller extends EventEmitter {
       this.invalidate('new user direction');
       this.lastEvaluation = '';
       this.wake();
-    } else if (event.hook_event_name === 'PreCompact' && this.state !== 'compacting') {
-      // A native compaction after the pause reached the worker does the job the
-      // pause asked for. Keep owning the paused worker so it is not stranded.
-      if (this.pending?.delivered && this.state === 'awaiting-idle' && this.isPending(this.pending)) {
-        this.pending.adoptedCompaction = true;
-        this.pending.lastBeforeCompaction = s.messages?.findLast(message => message.role === 'assistant')?.text ?? null;
-        this.record('native-compaction-adopted', { turnId: this.pending.turnId, trigger: event.trigger ?? null });
-      } else this.invalidate('native or manual compaction');
+    } else if (event.hook_event_name === 'PreCompact') {
+      this.beforeCompact(event, s);
+    } else if (event.hook_event_name === 'PostCompact') {
+      const turnId = event.turn_id ?? s.turnId;
+      if (turnId && turnId === this.pending?.compaction?.turnId) {
+        this.pending.compaction.postCompact = true;
+        if (timedOut(this.pending)) this.wake();
+      }
     }
 
     return {};
+  }
+
+  beforeCompact(event, s) {
+    const p = this.pending;
+    const turnId = event.turn_id ?? s.turnId;
+    if (this.state === 'compacting') return bindCompaction(p, turnId);
+    if (timedOut(p) && turnId && turnId === p.compaction?.turnId) return;
+    // A native compaction after the pause reached the worker already does the job.
+    if (p?.delivered && this.state === 'awaiting-idle' && this.isPending(p)) {
+      p.adoptedCompaction = true;
+      p.lastBeforeCompaction = s.messages?.findLast(message => message.role === 'assistant')?.text ?? null;
+      this.record('native-compaction-adopted', { turnId: p.turnId, trigger: event.trigger ?? null });
+    } else this.invalidate('native or manual compaction');
   }
 
   wake() {
@@ -294,9 +331,10 @@ export class Controller extends EventEmitter {
         this.skip('t3-writes-not-enabled', s); return;
       }
       if (this.state === 'recovery-required') {
-        // A failed/ambiguous operation must not silently strand a paused worker or
-        // cause a second blind mutation. Only a new user direction releases it.
-        if (s.userEpoch === this.pending.userEpoch) return;
+        if (s.userEpoch === this.pending.userEpoch) {
+          await this.reconcileCompaction(s);
+          return;
+        }
         this.invalidate('new direction after unavailable action');
       }
       if (this.pending?.adoptedCompaction && this.pending.stamp !== stamp(s) && this.state === 'awaiting-idle'
@@ -316,6 +354,7 @@ export class Controller extends EventEmitter {
         if (this.pauseIsIdle(s, this.pending)) await this.afterPause(s);
         return;
       }
+      if (s.awaitingTurnInput) { this.skip('awaiting-turn-input', s); return; }
       const u = usage(s);
       if (!(u.inputTokens >= (this.config.minInputTokens ?? DEFAULT_POLICY.minInputTokens)) || !u.contextWindow) {
         this.skip(!u.contextWindow ? 'context-capacity-unavailable' : 'below-input-floor', s); return;
@@ -481,48 +520,72 @@ export class Controller extends EventEmitter {
     const p = this.pending;
     if (!p?.delivered || !this.isPending(p)) return;
     const final = finalReport(s, p);
-    if (!final?.text?.trim() || final.truncated || final.text.startsWith('[earlier text omitted]')) {
+    const hasWrapUp = !!final?.text?.trim() && !final.truncated && !final.text.startsWith('[earlier text omitted]');
+    if (p.operationId && !hasWrapUp) {
       this.recover(p, { code: 'pause-wrapup-unavailable' }, 'pause-readiness');
       return;
     }
-    const evidenceGap = s.latestOmittedActivity?.sequence > final.sequence;
-    const packet = {
-      source: 'codex-visible-post-pause',
-      preNoticeReport: p.preNoticeReport && { text: p.preNoticeReport.text, sequence: p.preNoticeReport.sequence },
-      finalWrapUp: { text: final.text, sequence: final.sequence },
-      opaqueActivityAfterFinal: !!evidenceGap,
-    };
     this.state = 'checking-pause';
     try {
-      const result = await this.whilePending(p, () => this.assess(s, { signal: p.abort.signal, purpose: 'pause', packet }));
-      await this.reader.refresh();
-      if (!this.isPending(p)) return;
-      const fresh = this.reader.snapshot();
-      if (p.operationId && p.adoptedCompaction && (!this.pauseIsIdle(fresh, p) || stamp(fresh) !== p.stamp)) {
-        this.state = 'awaiting-idle'; return;
+      let fresh = s;
+      let deferral = 'unknown';
+      let continuation = 'unknown';
+      let freshEvidenceGap = false;
+      if (hasWrapUp) {
+        const evidenceGap = s.latestOmittedActivity?.sequence > final.sequence;
+        const packet = {
+          source: 'codex-visible-post-pause',
+          preNoticeReport: p.preNoticeReport && { text: p.preNoticeReport.text, sequence: p.preNoticeReport.sequence },
+          finalWrapUp: { text: final.text, sequence: final.sequence },
+          opaqueActivityAfterFinal: !!evidenceGap,
+        };
+        let result = null;
+        try {
+          result = await this.whilePending(p, () => this.assess(s, { signal: p.abort.signal, purpose: 'pause', packet }));
+        } catch (error) {
+          if (!this.isPending(p) || error?.code === 'action-cancelled') return;
+          if (p.operationId) throw error;
+        }
+        await this.reader.refresh();
+        if (!this.isPending(p)) return;
+        fresh = this.reader.snapshot();
+        if (p.operationId && p.adoptedCompaction && (!this.pauseIsIdle(fresh, p) || stamp(fresh) !== p.stamp)) {
+          this.state = 'awaiting-idle'; return;
+        }
+        if (fresh.runContinuation && fresh.turnStatus === 'active' && stamp(fresh) === p.stamp && fresh.supported && !fresh.userStopped) {
+          this.state = 'awaiting-idle'; return;
+        }
+        if (stamp(fresh) !== p.stamp || fresh.turnStatus !== 'idle' || !fresh.supported || fresh.userStopped) {
+          throw Object.assign(new Error('Pause state changed'), { code: 'pause-state-changed' });
+        }
+        const freshFinal = finalReport(fresh, p);
+        p.pauseWrapUp = freshFinal?.text ?? final.text;
+        freshEvidenceGap = fresh.latestOmittedActivity?.sequence > (freshFinal?.sequence ?? -1);
+        if (result) {
+          const rawDeferral = result.answers?.deferral?.choice ?? 'unknown';
+          const rawContinuation = result.answers?.continuation?.choice ?? 'unknown';
+          // T3 also advances its revision for events that leave the evidence unchanged.
+          const changed = p.operationId ? pauseEvidence(fresh, p) !== pauseEvidence(s, p) : fresh.revision !== s.revision;
+          this.record('pause-checked', { kind: p.kind, deferral: rawDeferral, continuation: rawContinuation, changed,
+            evidenceGap: !!freshEvidenceGap, evaluationId: result.evaluationId, checkpointEvaluationId: p.evaluationId,
+            latencyMs: result.latencyMs });
+          if (p.operationId) {
+            if (changed) throw Object.assign(new Error('Continuation evidence changed during the pause check'), { code: 'pause-continuation-stale' });
+            if (!['yes', 'no'].includes(rawDeferral)) throw Object.assign(new Error('Deferral answer is unknown'), { code: 'deferral-uncertain' });
+            if (!['yes', 'no'].includes(rawContinuation)) throw Object.assign(new Error('Continuation answer is unknown'), { code: 'continuation-uncertain' });
+          }
+          if (!changed) {
+            deferral = rawDeferral;
+            continuation = rawContinuation;
+          }
+        }
+      } else {
+        this.diagnose('pause-wrapup-unavailable', { kind: p.kind }, s);
       }
-      if (fresh.runContinuation && fresh.turnStatus === 'active' && stamp(fresh) === p.stamp && fresh.supported && !fresh.userStopped) {
-        this.state = 'awaiting-idle'; return;
-      }
-      if (stamp(fresh) !== p.stamp || fresh.turnStatus !== 'idle' || !fresh.supported || fresh.userStopped) {
-        throw Object.assign(new Error('Pause state changed'), { code: 'pause-state-changed' });
-      }
-      const deferral = result.answers?.deferral?.choice ?? 'unknown';
-      const continuation = result.answers?.continuation?.choice ?? 'unknown';
-      const freshFinal = finalReport(fresh, p);
-      p.pauseWrapUp = freshFinal?.text ?? final.text;
-      const freshEvidenceGap = fresh.latestOmittedActivity?.sequence > (freshFinal?.sequence ?? -1);
-      // T3 revisions advance on every event, including trailing ones after a turn ends.
-      const changed = pauseEvidence(fresh, p) !== pauseEvidence(s, p);
-      this.record('pause-checked', { kind: p.kind, deferral, continuation, changed, evidenceGap: !!freshEvidenceGap,
-        evaluationId: result.evaluationId, checkpointEvaluationId: p.evaluationId,
-        latencyMs: result.latencyMs });
-      if (changed) throw Object.assign(new Error('Continuation evidence changed during the pause check'), { code: 'pause-continuation-stale' });
-      if (!['yes', 'no'].includes(deferral)) throw Object.assign(new Error('Deferral answer is unknown'), { code: 'deferral-uncertain' });
-      if (!['yes', 'no'].includes(continuation)) throw Object.assign(new Error('Continuation answer is unknown'), { code: 'continuation-uncertain' });
+      const resume = continuation !== 'no';
       if (p.adoptedCompaction) {
         // Native compaction already ran; never request a second one.
-        if (continuation === 'yes') await this.continueWithoutCompaction(fresh, p);
+        if (resume) await this.continueWithoutCompaction(fresh, p);
         else {
           this.record('compacted', { kind: p.kind, origin: 'native' });
           this.codex.endOperation?.(s.sessionId);
@@ -532,10 +595,10 @@ export class Controller extends EventEmitter {
         }
         return;
       }
-      if (deferral === 'yes' || (freshEvidenceGap && p.kind !== 'pressure')) {
+      if (p.kind !== 'pressure' && (deferral === 'yes' || freshEvidenceGap)) {
         p.deferralReason = deferral === 'yes' ? 'agent-deferred-compaction' : 'opaque-activity-after-final';
         this.record('checkpoint-withdrawn', { reason: p.deferralReason });
-        if (continuation === 'yes') await this.continueWithoutCompaction(fresh, p);
+        if (resume) await this.continueWithoutCompaction(fresh, p);
         else {
           this.codex.endOperation?.(s.sessionId);
           this.pending = null;
@@ -544,8 +607,12 @@ export class Controller extends EventEmitter {
         }
         return;
       }
-      if (freshEvidenceGap) this.record('pressure-fallback', { reason: 'headroom decision retained despite opaque activity' });
-      await this.compact(fresh, continuation === 'yes');
+      if (deferral === 'yes' || freshEvidenceGap) {
+        this.record('pressure-fallback', { reason: deferral === 'yes'
+          ? 'headroom decision retained despite deferral'
+          : 'headroom decision retained despite opaque activity' });
+      }
+      await this.compact(fresh, resume);
     } catch (error) {
       if (!this.isPending(p) || error?.code === 'action-cancelled') return;
       if (error?.code === 'maintenance-busy') this.releaseBusy(s);
@@ -637,63 +704,89 @@ export class Controller extends EventEmitter {
           && stamp(snapshot) === p.stamp && snapshot.turnStatus === 'idle';
       };
       // Subscribe before dispatch so a quick completion cannot be missed.
-      completion = this.compactionCompletion(s.compactionGeneration);
+      p.compaction = { resume };
+      completion = this.compactionCompletion(p);
       stage = 'compaction-request';
-      await this.whilePending(p, () => this.codex.compact(s.sessionId, { expectedTurnId: before.lastTurnId, isCurrent }));
+      const receipt = await this.whilePending(p, () => this.codex.compact(s.sessionId, { expectedTurnId: before.lastTurnId, isCurrent }));
       if (!this.isPending(p)) return;
+      // T3's delivery receipt identifies the run even when the thread was idle.
+      if (p.operationId && receipt?.runId) p.compaction.turnId = receipt.runId;
       this.record('compaction-requested', { resume });
       // Only actual native completion authorizes resumption; an RPC ack is insufficient.
       stage = 'compaction-completion';
       await this.whilePending(p, () => completion.promise);
+    } catch (error) {
+      await this.compactionFailed(s, p, stage, error);
+      return;
+    } finally {
+      completion?.cancel();
+      if (this.cancelCompletion === completion?.cancel) this.cancelCompletion = null;
+    }
+    await this.finishCompaction(p);
+  }
+
+  async compactionFailed(s, p, stage, error) {
+    if (!this.isPending(p) || error?.code === 'action-cancelled') return;
+    const ambiguous = error?.ambiguous === true || stage === 'compaction-completion';
+    const reason = error?.code ?? error?.name ?? 'Error';
+    if (reason === 'maintenance-busy' && !error.ambiguous) return this.releaseBusy(s);
+    const superseded = await this.resumeSuperseded(p, error);
+    if (!this.isPending(p)) return;
+    if (superseded) return this.releaseSuperseded(s);
+    if (p.delivered || ambiguous) return this.recover(p, error, stage, ambiguous);
+    this.codex.endOperation?.(s.sessionId);
+    this.pending = null;
+    this.state = 'observing';
+    this.record('unavailable', { reason });
+  }
+
+  async reconcileCompaction(s) {
+    const p = this.pending;
+    if (!timedOut(p) || !p.compaction?.postCompact || s.turnStatus !== 'idle' || !observedCompaction(p, s)) return;
+    // Keep callbacks from the cancelled wait invalid. Only the continuation can run.
+    this.pending = { ...p, abort: new AbortController(), failure: null };
+    this.state = 'compacting';
+    await this.finishCompaction(this.pending);
+  }
+
+  canResume(p) {
+    const current = this.reader.snapshot();
+    return this.isPending(p) && current.turnStatus === 'idle' && observedCompaction(p, current)
+      && (!p.operationId || current.compactionRunStatus === 'completed');
+  }
+
+  async finishCompaction(p) {
+    const s = p.preCompactionSnapshot;
+    let stage = 'compaction-completion';
+    try {
       await this.reader.refresh();
       const after = this.reader.snapshot();
       if (!this.isPending(p)) return;
       if (!after.supported) throw Object.assign(new Error('Transcript unavailable'), { code: 'transcript-unavailable' });
-      if (!after.supported || after.userStopped || after.userEpoch !== s.userEpoch || after.turnStatus !== 'idle') {
+      if (after.turnStatus !== 'idle' || !observedCompaction(p, after)) {
         this.record('left-idle', { reason: 'new activity or stop after compaction' });
         return;
       }
       this.record('compacted', { kind: p.kind });
-      if (resume) {
-        stage = 'before-resume';
-        p.resumeFromTurn = after.turnId;
-        const context = await this.whilePending(p, () => this.codex.status(s.sessionId));
-        const resumeCurrent = () => {
-          const snapshot = this.reader.snapshot();
-          return this.isPending(p) && snapshot.supported && !snapshot.userStopped
-            && snapshot.userEpoch === s.userEpoch && snapshot.turnStatus === 'idle'
-            && snapshot.compactionGeneration === after.compactionGeneration;
-        };
-        if (!resumeCurrent()) {
-          if (this.isPending(p)) throw Object.assign(new Error('Continuation is no longer available'), { code: 'continuation-not-current' });
-          return;
-        }
-        stage = 'resume-request';
-        const message = controlText(RESUME_PREFIX, this.config.resumeMessage, RESUME_TEXT,
-          { ...p.templateContext, snapshot: p.preCompactionSnapshot, phase: 'resume',
-            reason: 'native-compaction-complete', trigger: p.kind, pauseWrapUp: p.pauseWrapUp,
-            lastBeforeCompaction: p.lastBeforeCompaction, compactionGeneration: after.compactionGeneration });
-        await this.whilePending(p, () => this.codex.resume(s.sessionId, message, {
-          expectedTurnId: context.lastTurnId,
-          isCurrent: resumeCurrent,
-        }));
-        if (!this.isPending(p)) return;
-        this.record('resumed');
+      if (!p.compaction.resume) return;
+      stage = 'before-resume';
+      p.resumeFromTurn = after.turnId;
+      const context = await this.whilePending(p, () => this.codex.status(s.sessionId));
+      if (context.lastTurnId !== after.turnId || !this.canResume(p)) {
+        throw Object.assign(new Error('Continuation is no longer available'), { code: 'continuation-not-current' });
       }
+      stage = 'resume-request';
+      const message = controlText(RESUME_PREFIX, this.config.resumeMessage, RESUME_TEXT,
+        { ...p.templateContext, snapshot: s, phase: 'resume',
+          reason: 'native-compaction-complete', trigger: p.kind, pauseWrapUp: p.pauseWrapUp,
+          lastBeforeCompaction: p.lastBeforeCompaction, compactionGeneration: after.compactionGeneration });
+      await this.whilePending(p, () => this.codex.resume(s.sessionId, message, {
+        expectedTurnId: after.turnId, isCurrent: () => this.canResume(p),
+      }));
+      if (this.isPending(p)) this.record('resumed');
     } catch (error) {
-      if (!this.isPending(p) || error?.code === 'action-cancelled') return;
-      const ambiguous = error?.ambiguous === true || stage === 'compaction-completion';
-      const reason = error?.code ?? error?.name ?? 'Error';
-      if (reason === 'maintenance-busy' && !error?.ambiguous) {
-        this.releaseBusy(s);
-      } else if (await this.resumeSuperseded(p, error)) {
-        if (this.isPending(p)) this.releaseSuperseded(s);
-      } else if (p.delivered || ambiguous) {
-        this.recover(p, error, stage, ambiguous);
-      } else this.record('unavailable', { reason });
+      await this.compactionFailed(s, p, stage, error);
     } finally {
-      completion?.cancel();
-      if (this.cancelCompletion === completion?.cancel) this.cancelCompletion = null;
       if (this.pending === p && this.state !== 'recovery-required') {
         this.codex.endOperation?.(s.sessionId);
         this.pending = null;
@@ -702,7 +795,7 @@ export class Controller extends EventEmitter {
     }
   }
 
-  compactionCompletion(generation) {
+  compactionCompletion(p) {
     let cancel;
     const promise = new Promise((resolve, reject) => {
       let settled = false;
@@ -713,12 +806,16 @@ export class Controller extends EventEmitter {
         this.reader.off('change', check);
         error ? reject(error) : resolve();
       };
+      let expired = false;
       const check = () => {
         const s = this.reader.snapshot();
-        if (s.compactionGeneration > generation && s.turnStatus === 'idle'
-          && (this.codex.capabilities?.explicitMaintenance !== true || s.compactionRunStatus === 'completed')) finish();
+        if (s.compactionGeneration > p.generation && s.turnStatus === 'idle'
+          && (!p.operationId || s.compactionRunStatus === 'completed')) return finish();
+        if (expired && !(s.turnStatus === 'active' && sameCompactionTurn(p, s))) {
+          finish(Object.assign(new Error('No compaction completion'), { code: 'compaction-timeout' }));
+        }
       };
-      const timer = setTimeout(() => finish(Object.assign(new Error('No compaction completion'), { code: 'compaction-timeout' })), this.config.compactionTimeoutMs ?? 300000);
+      const timer = setTimeout(() => { expired = true; check(); }, this.config.compactionTimeoutMs ?? 300000);
       cancel = () => finish(cancelled());
       this.reader.on('change', check);
       this.cancelCompletion = cancel;
